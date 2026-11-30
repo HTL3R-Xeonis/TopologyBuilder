@@ -978,7 +978,7 @@ class VMOrchestrator:
         Read-only - see delete_orphans to actually remove what this finds.
         :param graph: the topology that should currently be deployed
         :param project_name: name of the GNS3 project to check
-        :return: list of {"type": "gns3_node" | "esxi_vm", "name": ..., "reason": ...}
+        :return: list of {"type": "gns3_node" | "esxi_vm" | "esxi_port_group", "name": ..., "reason": ...}
         """
         orphans: list[dict[str, str]] = []
         known_names = set(graph.nodes)
@@ -1029,18 +1029,46 @@ class VMOrchestrator:
                     f"file",
                 }
             )
+        orphans.extend(self.find_unused_port_groups(graph))
         return orphans
 
-    def delete_orphans(self, orphans: list[dict[str, str]], project_name: str) -> None:
+    def find_unused_port_groups(self, graph: Graph) -> list[dict[str, str]]:
+        """
+        Port groups on the tool's virtual switch that no VM and no port uses and that the graph does not describe:
+        leftovers of nodes that were deleted before ``TopologyBackend.remove_node`` removed port groups itself, or of a
+        deployment that was torn down by hand. Reported in the same form as the other orphans (type ``esxi_port_group``)
+        so ``delete_orphans`` removes them on request. Read-only.
+        :param graph: the topology that should currently be deployed
+        :return: list of {"type": "esxi_port_group", "name": ..., "reason": ...}
+        """
+        keep = {vlan.name for vlan in graph.vlans()}
+        return [
+            {
+                "type": "esxi_port_group",
+                "name": str(group["name"]),
+                "reason": f"ESXi port group '{group['name']}' (VLAN {group['vlan_id']}) has no network adapter on it "
+                f"and belongs to no interface of the topology file",
+            }
+            for group in self.esxi_connection.find_unused_port_groups(keep)
+        ]
+
+    def delete_orphans(
+        self,
+        orphans: list[dict[str, str]],
+        project_name: str,
+        graph: Graph | None = None,
+    ) -> None:
         """
         Deletes every orphan find_orphans previously reported. Re-resolves
         the live project/node/VM list itself rather than trusting any
         node_id captured by an earlier find_orphans call, since an orphan
         list is often reviewed by a human (or held by a CLI's --fix flag
         for a moment) before anything is actually deleted, and live state
-        can move in between.
+        can move in between. A reported port group is checked again the same way: it is only deleted if
+        it is still unused (and, when ``graph`` is given, still not part of it).
         :param orphans: exactly what find_orphans returned (or a subset of it)
         :param project_name: name of the GNS3 project the gns3_node orphans belong to
+        :param graph: the topology, to keep a port group that has become part of it since the scan
         :return:
         """
         gns3_orphan_names = {o["name"] for o in orphans if o["type"] == "gns3_node"}
@@ -1072,6 +1100,15 @@ class VMOrchestrator:
             for vm in self.esxi_connection.get_all_vms():
                 if vm.name in esxi_orphan_names:
                     self.esxi_connection.delete_vm(vm)
+
+        port_group_names = {
+            o["name"] for o in orphans if o["type"] == "esxi_port_group"
+        }
+        if port_group_names:
+            keep = {vlan.name for vlan in graph.vlans()} if graph is not None else set()
+            for group in self.esxi_connection.find_unused_port_groups(keep):
+                if group["name"] in port_group_names:
+                    self.esxi_connection.delete_port_group(str(group["name"]))
 
     def repair_graph(self, graph: Graph, project_name: str) -> list[str]:
         """

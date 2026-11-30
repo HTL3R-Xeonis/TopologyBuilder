@@ -2344,3 +2344,57 @@ def esxi_connection_087() -> None:
     _reset_settings()
 
     vm.ReconfigVM_Task.assert_not_called()
+
+
+@allure.title(
+    "find_unused_port_groups meldet nur Port-Groups ohne Netzwerkkarte, Port, Trunk und Topologie"
+)
+@allure.description(
+    "Überprüft, dass eine Port-Group nur dann als unbenutzt gemeldet wird, wenn keine VM (auch keine "
+    "ausgeschaltete) eine Karte darauf hat, kein Host-Port daran hängt, sie nicht die Trunk-Port-Group ist und "
+    "nicht zu den übergebenen Namen der Topologie gehört; die Liste ist nach Namen sortiert"
+)
+@allure.tag("positiv-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def esxi_connection_088() -> None:
+    from pyVmomi import vim
+
+    _reset_settings()
+    conn = _make_esxi_connection()
+
+    def group(name: str, vlan: int, ports: list | None = None) -> MagicMock:
+        pg = MagicMock()
+        pg.spec.name = name
+        pg.spec.vlanId = vlan
+        pg.port = ports or []
+        return pg
+
+    conn._get_port_groups = MagicMock(
+        return_value=[
+            group("zz-b_eth0", 5),
+            group("zz-a_eth1", 4),
+            group("VM1_eth0", 2),  # a VM has an adapter on it
+            group("PC4_eth0", 3),  # in the topology
+            group(Settings.ESXI.TRUNK_PORT_GROUP, 4095),
+            group("live_eth0", 6, ports=[MagicMock()]),  # a host port is connected
+        ]
+    )
+    card = MagicMock(spec=vim.vm.device.VirtualVmxnet3)
+    card.backing = MagicMock()
+    card.backing.deviceName = "VM1_eth0"
+    vm = MagicMock()
+    vm.config.hardware.device = [card, MagicMock()]
+    no_config = MagicMock()
+    no_config.config = None
+    conn.get_all_vms = MagicMock(return_value=[vm, no_config])
+
+    result = conn.find_unused_port_groups({"PC4_eth0"})
+
+    assert result == [
+        {"name": "zz-a_eth1", "vlan_id": 4},
+        {"name": "zz-b_eth0", "vlan_id": 5},
+    ]
+    Settings.ONLY_ON_GNS3 = True
+    assert conn.find_unused_port_groups() == []
+    _reset_settings()

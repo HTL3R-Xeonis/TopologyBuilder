@@ -2395,3 +2395,58 @@ def vm_orchestrator_068() -> None:
 
     esxi_connection.delete_port_group.side_effect = RuntimeError("in use")
     orchestrator.remove_esxi_node_port_groups(graph, "VM1")  # only logged
+
+
+@allure.title(
+    "find_orphans meldet unbenutzte Port-Groups als esxi_port_group, ohne die der Topologie"
+)
+@allure.description(
+    "Überprüft, dass find_orphans die von der ESXi-Verbindung gemeldeten unbenutzten Port-Groups als Orphans "
+    "vom Typ esxi_port_group mit VLAN im Text liefert und dabei die Port-Group-Namen des Graphen als "
+    "zu behaltend übergibt"
+)
+@allure.tag("positiv-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_069() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    esxi_connection.get_all_vms.return_value = []
+    esxi_connection.find_gns3_vm.return_value = None
+    esxi_connection.find_unused_port_groups.return_value = [
+        {"name": "zz-a_eth1", "vlan_id": 4}
+    ]
+    graph = _graph_with_vm("eth0")
+
+    with patch("src.vm_orchestrator.vm_orchestrator.GNS3Connection") as gns3_cls:
+        gns3_cls.list_all_projects.return_value = []
+        found = orchestrator.find_orphans(graph, "lab")
+
+    assert [(o["type"], o["name"]) for o in found] == [("esxi_port_group", "zz-a_eth1")]
+    assert "VLAN 4" in found[0]["reason"]
+    assert esxi_connection.find_unused_port_groups.call_args.args[0] == {"VM1_eth0"}
+
+
+@allure.title(
+    "delete_orphans löscht einen gemeldeten Port-Group-Orphan nur, wenn er noch unbenutzt ist"
+)
+@allure.description(
+    "Überprüft, dass delete_orphans die Port-Group erneut gegen den Live-Zustand prüft: gelöscht wird nur, was "
+    "weiterhin unbenutzt gemeldet wird; eine inzwischen benutzte oder zum Graphen gehörende Port-Group bleibt"
+)
+@allure.tag("negativ-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_070() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    esxi_connection.find_unused_port_groups.return_value = [
+        {"name": "zz-a_eth1", "vlan_id": 4}
+    ]
+    orphans = [
+        {"type": "esxi_port_group", "name": "zz-a_eth1", "reason": "..."},
+        {"type": "esxi_port_group", "name": "now-used", "reason": "..."},
+    ]
+
+    orchestrator.delete_orphans(orphans, "lab", _graph_with_vm("eth0"))
+
+    esxi_connection.delete_port_group.assert_called_once_with("zz-a_eth1")
+    assert esxi_connection.find_unused_port_groups.call_args.args[0] == {"VM1_eth0"}

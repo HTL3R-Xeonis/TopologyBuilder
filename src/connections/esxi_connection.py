@@ -680,6 +680,40 @@ class ESXiConnection(GenericConnection):
         self._ensure_port_group(Settings.ESXI.TRUNK_PORT_GROUP, 4095, strict=False)
         self.ensure_bridging_security_policy(Settings.ESXI.TRUNK_PORT_GROUP)
 
+    def find_unused_port_groups(
+        self, keep_names: set[str] | None = None
+    ) -> list[dict[str, str | int]]:
+        """
+        Port groups on the tool's virtual switch that nothing uses any more: no VM has a network adapter on them (a
+        powered-off or parked VM counts, its adapter still names the group), no port of the host is connected to them,
+        they are not the trunk port group and not in ``keep_names``. What ``TopologyBackend.remove_node`` did not clean
+        up before it deleted a node's port groups itself stays behind this way, and so do the groups of a deployment
+        that was torn down by hand. Read-only.
+        :param keep_names: port group names that must not be reported (the ones the topology file describes)
+        :return: list of {"name", "vlan_id"} dicts, sorted by name
+        :raises ValueError: Is thrown when no virtual Switch was found.
+        """
+        if Settings.ONLY_ON_GNS3:
+            return []
+        keep = set(keep_names or ()) | {Settings.ESXI.TRUNK_PORT_GROUP}
+        used: set[str] = set()
+        for vm in self.get_all_vms():
+            config = getattr(vm, "config", None)
+            if config is None:  # a VM that is being created or deleted has no config
+                continue
+            for device in config.hardware.device:
+                if isinstance(device, vim.vm.device.VirtualEthernetCard):
+                    name = getattr(device.backing, "deviceName", None)
+                    if name:
+                        used.add(name)
+        found: list[dict[str, str | int]] = []
+        for port_group in self._get_port_groups():
+            name = port_group.spec.name
+            if name in keep or name in used or getattr(port_group, "port", None):
+                continue
+            found.append({"name": name, "vlan_id": port_group.spec.vlanId})
+        return sorted(found, key=lambda item: str(item["name"]))
+
     def _get_port_groups(self) -> list[pyVmomi.vim.host.PortGroup]:
         """
         Returns a list of all port groups connected to the virtual switch.

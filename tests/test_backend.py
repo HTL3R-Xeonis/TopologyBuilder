@@ -530,7 +530,11 @@ def backend_016(tmp_path) -> None:
     assert orchestrator.find_orphans.call_args.args[1] == "topology"
 
     backend.delete_orphans(topology_file, [orphan])
-    orchestrator.delete_orphans.assert_called_once_with([orphan], "topology")
+    args = orchestrator.delete_orphans.call_args.args
+    assert args[:2] == ([orphan], "topology")
+    assert (
+        args[2] is not None
+    )  # the graph, so a port group that became part of it is kept
 
 
 @allure.title("Ein Fehler beim Reparieren der Subinterfaces bricht verify nicht ab")

@@ -660,7 +660,7 @@ def orphans(
         typer.echo(f"[{orphan['type']}] {orphan['reason']}")
 
     if fix:
-        orchestrator.delete_orphans(found, project_name)
+        orchestrator.delete_orphans(found, project_name, graph)
         typer.secho(f"Deleted {len(found)} orphan(s).", fg=typer.colors.YELLOW)
         return
 

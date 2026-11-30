@@ -492,7 +492,7 @@ class TopologyBackend:
         Live GNS3 nodes / tool-created ESXi VMs with no matching node in
         topology_file - see VMOrchestrator.find_orphans.
         :param topology_file: path to the topology YAML file
-        :return: [{"type": "gns3_node" | "esxi_vm", "name": ..., "reason": ...}, ...]
+        :return: [{"type": "gns3_node" | "esxi_vm" | "esxi_port_group", "name": ..., "reason": ...}, ...]
         """
         _, graph = self._load(topology_file)
         project_name = self._set_project_name(topology_file)
@@ -506,8 +506,9 @@ class TopologyBackend:
         :param topology_file: path to the topology YAML file (only used to resolve the GNS3 project name)
         :param orphans: orphans to delete
         """
+        _, graph = self._load(topology_file)
         project_name = self._set_project_name(topology_file)
-        self._orchestrator.delete_orphans(orphans, project_name)
+        self._orchestrator.delete_orphans(orphans, project_name, graph)
 
     def remove_link(
         self,
