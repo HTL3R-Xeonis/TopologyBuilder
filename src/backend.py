@@ -405,6 +405,8 @@ class TopologyBackend:
             vm = self._orchestrator.esxi_connection.get_vm(name)
             if vm is not None:
                 self._orchestrator.esxi_connection.delete_vm(vm)
+            # the VM's own port groups would stay on the host otherwise
+            self._orchestrator.remove_esxi_node_port_groups(graph, name)
 
         validator.remove_node(name)
         validator.save()

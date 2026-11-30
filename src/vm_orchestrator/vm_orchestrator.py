@@ -444,6 +444,38 @@ class VMOrchestrator:
         except Exception as exc:  # noqa: BLE001  # housekeeping: the adapter is already gone
             logger.warning(f"Could not delete the port group {port_group_name}: {exc}")
 
+    def remove_esxi_node_port_groups(self, graph: Graph, node_name: str) -> None:
+        """
+        Deletes the port groups of an ESXi VM that has just been deleted (``TopologyBackend.remove_node``): the VM is
+        gone, so its own ``<node>_<interface>`` groups, including those of interfaces without a link, would otherwise
+        stay on the host for good. A port group that another node of the graph shares (a direct ESXi-to-ESXi link
+        has one group for both ends) is kept, because the other end's adapter still sits on it. A group that cannot be
+        deleted is only logged: it is housekeeping and the VM is already gone, so the call can be repeated.
+        :param graph: the graph that still contains the node (its interfaces name the port groups)
+        :param node_name: name of the deleted ESXi VM
+        :return:
+        """
+        node = graph.nodes.get(node_name)
+        if node is None:
+            return
+        shared = {
+            interface.vlan.name
+            for other in graph.nodes.values()
+            if other is not node
+            for interface in other.interfaces.values()
+            if interface.vlan is not None
+        }
+        names = {
+            interface.vlan.name
+            for interface in node.interfaces.values()
+            if interface.vlan is not None
+        }
+        for name in sorted(names - shared):
+            try:
+                self.esxi_connection.delete_port_group(name)
+            except Exception as exc:  # noqa: BLE001  # housekeeping: the VM is already gone
+                logger.warning(f"Could not delete the port group {name}: {exc}")
+
     def destroy_graph(self, graph: Graph, project_name: str) -> None:
         """
         Tears down a previously deployed topology: deletes its ESXi-hosted

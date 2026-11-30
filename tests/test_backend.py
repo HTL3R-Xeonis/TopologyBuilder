@@ -1020,6 +1020,40 @@ def backend_030(tmp_path) -> None:
     assert "extra_interfaces" not in _saved(topology_file)
 
 
+@allure.title("remove_node löscht danach die Port-Groups des ESXi-Knotens")
+@allure.description(
+    "Überprüft, dass remove_node() für einen ON_ESXI-Knoten nach dem Löschen der VM (auch wenn sie schon fehlt) "
+    "die Port-Groups des Knotens über den Orchestrator bereinigt, mit dem Graphen, der den Knoten noch enthält"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_032(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _copy_topology(tmp_path)
+    backend, orchestrator = _make_backend()
+    order: list[str] = []
+    live_vm = MagicMock()
+    orchestrator.esxi_connection.get_vm.return_value = live_vm
+    orchestrator.esxi_connection.delete_vm.side_effect = lambda *_: order.append("vm")
+    orchestrator.remove_esxi_node_port_groups.side_effect = lambda *_: order.append(
+        "port groups"
+    )
+
+    with patch("src.backend.GNS3Connection"):
+        backend.remove_node(topology_file, "PC4")
+
+    assert order == ["vm", "port groups"]
+    graph, name = orchestrator.remove_esxi_node_port_groups.call_args[0]
+    assert name == "PC4" and "PC4" in graph.nodes
+
+    orchestrator.esxi_connection.get_vm.return_value = None
+    order.clear()
+    with patch("src.backend.GNS3Connection"):
+        backend.remove_node(topology_file, "PC5")
+    assert order == ["port groups"]
+
+
 @allure.title("deploy_topology baut den Graph mit extra_interfaces aus dem YAML-Text")
 @allure.description(
     "Überprüft, dass deploy_topology() die extra_interfaces des übergebenen YAML-Textes in den deployten Graphen "

@@ -2341,3 +2341,57 @@ def vm_orchestrator_066() -> None:
     )
     with pytest.raises(RuntimeError, match="no hot-remove"):
         orchestrator.remove_esxi_interface(graph, "VM1", "VM1_eth1")
+
+
+@allure.title(
+    "remove_esxi_node_port_groups löscht die Port-Groups des Knotens, auch die ohne Link"
+)
+@allure.description(
+    "Überprüft, dass nach dem Löschen einer ESXi-VM alle Port-Groups ihrer Schnittstellen (auch aus "
+    "extra_interfaces) gelöscht werden, und dass ein unbekannter Knoten nichts löscht"
+)
+@allure.tag("positiv-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_067() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    graph = _graph_with_vm("eth0", "eth1")
+
+    orchestrator.remove_esxi_node_port_groups(graph, "VM1")
+
+    deleted = sorted(
+        c.args[0] for c in esxi_connection.delete_port_group.call_args_list
+    )
+    assert deleted == ["VM1_eth0", "VM1_eth1"]
+
+    esxi_connection.delete_port_group.reset_mock()
+    orchestrator.remove_esxi_node_port_groups(graph, "GHOST")
+    esxi_connection.delete_port_group.assert_not_called()
+
+
+@allure.title(
+    "remove_esxi_node_port_groups behält eine Port-Group, die der Partner mitbenutzt"
+)
+@allure.description(
+    "Überprüft, dass die gemeinsame Port-Group einer direkten ESXi-zu-ESXi-Verbindung nicht gelöscht wird "
+    "(die Karte des anderen Endes hängt noch daran), die übrigen Gruppen des Knotens aber schon, und dass ein "
+    "Fehler beim Löschen nur protokolliert wird"
+)
+@allure.tag("negativ-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_068() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    Settings.API.LITERAL_API_VALUES = True
+    graph = Graph(
+        [{"image": "Ubuntu-Server", "role": "VM", "names": ["VM1", "VM2"]}],
+        [["VM1", "eth0", "VM2", "eth0"]],
+        {"VM1": ["eth1"]},
+    )
+
+    orchestrator.remove_esxi_node_port_groups(graph, "VM1")
+    deleted = [c.args[0] for c in esxi_connection.delete_port_group.call_args_list]
+    assert deleted == ["VM1_eth1"]  # VM1_eth0 is shared with VM2
+
+    esxi_connection.delete_port_group.side_effect = RuntimeError("in use")
+    orchestrator.remove_esxi_node_port_groups(graph, "VM1")  # only logged
