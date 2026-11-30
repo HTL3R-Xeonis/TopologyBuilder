@@ -710,3 +710,334 @@ def backend_021(tmp_path) -> None:
     deleted = _remove_parallel(tmp_path, nodes, links[:1], if1="Gi0/1", if2="Gi0/1")
 
     deleted.assert_not_called()
+
+
+_INTERFACE_TOPOLOGY = """
+nodes:
+  - image: Ubuntu-Server
+    role: VM
+    names: [VM1, VM2, VM3]
+  - image: VPCS
+    role: PC
+    names: [PC1]
+edges:
+  - [VM1, ens160, PC1, eth0]
+"""
+
+
+def _interface_topology(tmp_path, extra: str = "") -> str:
+    """A topology with three ESXi VMs (VM1 linked to a GNS3 node) and one GNS3 node, plus ``extra`` YAML."""
+    Settings.API.LITERAL_API_VALUES = True
+    target = tmp_path / "topology.yaml"
+    target.write_text(_INTERFACE_TOPOLOGY + extra)
+    return str(target)
+
+
+def _saved(topology_file: str) -> dict:
+    import yaml
+
+    with open(topology_file) as file:
+        return yaml.safe_load(file)
+
+
+@allure.title(
+    "add_interface deployt inkrementell und schreibt erst danach extra_interfaces"
+)
+@allure.description(
+    "Überprüft, dass add_interface() den Graphen mit der neuen Schnittstelle ohne Nachbar und mit eigener "
+    "Port-Group inkrementell deployt und die YAML erst nach dem erfolgreichen Deploy um extra_interfaces ergänzt "
+    "(die vorhandenen Edges bleiben)"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_022(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(tmp_path)
+    backend, orchestrator = _make_backend()
+    seen = {}
+
+    def deploy(graph, *args, **kwargs) -> None:
+        seen["file_during_deploy"] = _saved(topology_file)
+        seen["graph"] = graph
+        seen["incremental"] = kwargs["incremental"]
+
+    orchestrator.deploy_graph.side_effect = deploy
+
+    backend.add_interface(topology_file, "VM1", "eth1")
+
+    interface = seen["graph"].nodes["VM1"].interfaces["eth1"]
+    assert interface.neighbour is None
+    assert interface.vlan.name == "VM1_eth1"
+    assert seen["incremental"] is True
+    assert "extra_interfaces" not in seen["file_during_deploy"]
+    saved = _saved(topology_file)
+    assert saved["extra_interfaces"] == {"VM1": ["eth1"]}
+    assert saved["edges"] == [["VM1", "ens160", "PC1", "eth0"]]
+    assert Settings.GNS3.PROJECT_NAME == "topology"
+
+
+@allure.title(
+    "add_interface lässt die YAML bei einem fehlgeschlagenen Deploy unverändert"
+)
+@allure.description(
+    "Überprüft, dass ein RuntimeError des Deploys durchgereicht wird und die Datei danach unverändert ist"
+)
+@allure.tag("negativ-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_023(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(tmp_path)
+    before = open(topology_file).read()
+    backend, orchestrator = _make_backend()
+    orchestrator.deploy_graph.side_effect = RuntimeError("deploy failed")
+
+    with pytest.raises(RuntimeError, match="deploy failed"):
+        backend.add_interface(topology_file, "VM1", "eth1")
+
+    assert open(topology_file).read() == before
+
+
+@allure.title(
+    "add_interface lehnt ungültige Angaben mit ValueError ab, ohne zu deployen"
+)
+@allure.description(
+    "Überprüft: unbekannter Knoten, GNS3-Knoten, leerer Name, Name schon von einer Edge oder einer extra-"
+    "Schnittstelle belegt (auch über denselben Port-Group-Namen) und mehr als 10 Karten je VM"
+)
+@allure.tag("negativ-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+@pytest.mark.parametrize(
+    "node, interface",
+    [
+        ("GHOST", "eth1"),
+        ("PC1", "eth1"),
+        ("VM2", ""),
+        ("VM2", " eth1"),
+        ("VM1", "ens160"),
+        ("VM2", "eth1"),
+        ("VM2", "a-b"),
+    ],
+)
+def backend_024(tmp_path, node: str, interface: str) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(
+        tmp_path, "extra_interfaces:\n  VM2: [eth1, a/b]\n"
+    )
+    backend, orchestrator = _make_backend()
+    before = open(topology_file).read()
+
+    with pytest.raises(ValueError):
+        backend.add_interface(topology_file, node, interface)
+
+    orchestrator.deploy_graph.assert_not_called()
+    assert open(topology_file).read() == before
+
+
+@allure.title("add_interface hält die Grenze von 10 Netzwerkkarten je VM ein")
+@allure.description(
+    "Überprüft, dass die zehnte Karte (Edges und extra-Schnittstellen zusammen) noch geht und die elfte mit ValueError "
+    "abgelehnt wird"
+)
+@allure.tag("negativ-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.NORMAL)
+def backend_025(tmp_path) -> None:
+    _reset_settings()
+    names = ", ".join(f"e{i}" for i in range(8))
+    topology_file = _interface_topology(
+        tmp_path, f"extra_interfaces:\n  VM1: [{names}]\n"
+    )
+    backend, orchestrator = _make_backend()
+
+    backend.add_interface(topology_file, "VM1", "e8")  # 1 edge + 9 extra = 10
+    with pytest.raises(ValueError, match="at most 10"):
+        backend.add_interface(topology_file, "VM1", "e9")
+
+    assert orchestrator.deploy_graph.call_count == 1
+    assert len(_saved(topology_file)["extra_interfaces"]["VM1"]) == 9
+
+
+@allure.title("add_interface behält bei einer VM ohne Edge deren Standard-Karte")
+@allure.description(
+    "Überprüft, dass eine VM ohne Edge und ohne extra_interfaces (im Graph nur das implizite eth0) beim "
+    "Hinzufügen von eth1 beides in extra_interfaces bekommt, damit die vorhandene eth0-Karte nicht verwaist, und "
+    "dass das Hinzufügen von eth0 selbst nur diesen einen Eintrag schreibt"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_026(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(tmp_path)
+    backend, orchestrator = _make_backend()
+
+    backend.add_interface(topology_file, "VM2", "eth1")
+    deployed = orchestrator.deploy_graph.call_args[0][0]
+    assert list(deployed.nodes["VM2"].interfaces) == ["eth0", "eth1"]
+    assert _saved(topology_file)["extra_interfaces"] == {"VM2": ["eth0", "eth1"]}
+
+    backend.add_interface(topology_file, "VM3", "eth0")
+    assert _saved(topology_file)["extra_interfaces"]["VM3"] == ["eth0"]
+
+
+@allure.title(
+    "remove_interface deployt, entfernt Karte und Port-Group, und schreibt die YAML zuletzt"
+)
+@allure.description(
+    "Überprüft die Reihenfolge deploy_graph (Graph ohne die Schnittstelle) -> remove_esxi_interface mit dem "
+    "Port-Group-Namen -> YAML speichern, dass der leere Knoten-Eintrag verschwindet und andere Schnittstellen bleiben"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_027(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(
+        tmp_path, "extra_interfaces:\n  VM1: [eth1]\n  VM2: [eth0, eth1]\n"
+    )
+    backend, orchestrator = _make_backend()
+    order = []
+    orchestrator.deploy_graph.side_effect = lambda *a, **k: order.append(
+        ("deploy", _saved(topology_file)["extra_interfaces"])
+    )
+    orchestrator.remove_esxi_interface.side_effect = lambda *a, **k: order.append(
+        ("remove", _saved(topology_file)["extra_interfaces"])
+    )
+
+    backend.remove_interface(topology_file, "VM1", "eth1")
+
+    assert [step for step, _ in order] == ["deploy", "remove"]
+    assert all(
+        "VM1" in files for _, files in order
+    )  # still unsaved while the live parts run
+    graph, node, port_group = orchestrator.remove_esxi_interface.call_args[0]
+    assert (node, port_group) == ("VM1", "VM1_eth1")
+    assert "eth1" not in graph.nodes["VM1"].interfaces
+    assert _saved(topology_file)["extra_interfaces"] == {"VM2": ["eth0", "eth1"]}
+
+    backend.remove_interface(topology_file, "VM2", "eth1")
+    assert _saved(topology_file)["extra_interfaces"] == {"VM2": ["eth0"]}
+
+
+@allure.title(
+    "remove_interface lehnt ungültige Angaben mit ValueError ab, ohne etwas zu ändern"
+)
+@allure.description(
+    "Überprüft: unbekannter Knoten, GNS3-Knoten, unbekannte Schnittstelle, Schnittstelle einer Edge (erst den "
+    "Link entfernen), die implizite Standard-Schnittstelle und die letzte Schnittstelle der VM"
+)
+@allure.tag("negativ-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+@pytest.mark.parametrize(
+    "node, interface",
+    [
+        ("GHOST", "eth1"),
+        ("PC1", "eth1"),
+        ("VM1", "nope"),
+        ("VM1", "ens160"),
+        ("VM3", "eth0"),
+        ("VM2", "eth1"),
+    ],
+)
+def backend_028(tmp_path, node: str, interface: str) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(
+        tmp_path, "extra_interfaces:\n  VM1: [eth1]\n  VM2: [eth1]\n"
+    )
+    backend, orchestrator = _make_backend()
+    before = open(topology_file).read()
+
+    with pytest.raises(ValueError):
+        backend.remove_interface(topology_file, node, interface)
+
+    orchestrator.deploy_graph.assert_not_called()
+    orchestrator.remove_esxi_interface.assert_not_called()
+    assert open(topology_file).read() == before
+
+
+@allure.title(
+    "remove_interface lässt die YAML bei einem Fehler unverändert und ist wiederholbar"
+)
+@allure.description(
+    "Überprüft, dass ein Fehler beim Entfernen der Karte die YAML nicht verändert und der Aufruf danach erfolgreich "
+    "wiederholt werden kann"
+)
+@allure.tag("negativ-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_029(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(tmp_path, "extra_interfaces:\n  VM1: [eth1]\n")
+    before = open(topology_file).read()
+    backend, orchestrator = _make_backend()
+    orchestrator.remove_esxi_interface.side_effect = [
+        RuntimeError("no hot-remove"),
+        None,
+    ]
+
+    with pytest.raises(RuntimeError, match="no hot-remove"):
+        backend.remove_interface(topology_file, "VM1", "eth1")
+    assert open(topology_file).read() == before
+
+    backend.remove_interface(topology_file, "VM1", "eth1")
+    assert "extra_interfaces" not in _saved(topology_file)
+
+
+@allure.title(
+    "add_link auf eine Schnittstelle ohne Link macht sie zum Link, remove_node nimmt sie mit"
+)
+@allure.description(
+    "Überprüft, dass add_link() auf eine Schnittstelle aus extra_interfaces diese dort entfernt und stattdessen "
+    "als Edge schreibt (die Port-Group <Knoten>_<Schnittstelle> bleibt für einen GNS3-Partner dieselbe), und dass "
+    "remove_node() die extra_interfaces des Knotens entfernt"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_030(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(
+        tmp_path, "extra_interfaces:\n  VM1: [eth1]\n  VM2: [eth1]\n"
+    )
+    backend, orchestrator = _make_backend()
+
+    backend.add_link(topology_file, "VM1", "eth1", "PC1", "eth1")
+
+    graph = orchestrator.deploy_graph.call_args[0][0]
+    assert graph.nodes["VM1"].interfaces["eth1"].vlan.name == "VM1_eth1"
+    assert graph.nodes["VM1"].interfaces["eth1"].neighbour.name == "PC1"
+    saved = _saved(topology_file)
+    assert ["VM1", "eth1", "PC1", "eth1"] in saved["edges"]
+    assert saved["extra_interfaces"] == {"VM2": ["eth1"]}
+
+    orchestrator.esxi_connection.get_vm.return_value = None
+    with patch("src.backend.GNS3Connection"):
+        backend.remove_node(topology_file, "VM2")
+    assert "extra_interfaces" not in _saved(topology_file)
+
+
+@allure.title("deploy_topology baut den Graph mit extra_interfaces aus dem YAML-Text")
+@allure.description(
+    "Überprüft, dass deploy_topology() die extra_interfaces des übergebenen YAML-Textes in den deployten Graphen "
+    "übernimmt und mit dem Text in die Datei schreibt"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.NORMAL)
+def backend_031(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _interface_topology(tmp_path)
+    backend, orchestrator = _make_backend()
+    text = _INTERFACE_TOPOLOGY + "extra_interfaces:\n  VM3: [eth4]\n"
+
+    graph = backend.deploy_topology(topology_file, text)
+
+    assert list(graph.nodes["VM3"].interfaces) == ["eth4"]
+    assert list(orchestrator.deploy_graph.call_args[0][0].nodes["VM3"].interfaces) == [
+        "eth4"
+    ]
+    assert _saved(topology_file)["extra_interfaces"] == {"VM3": ["eth4"]}

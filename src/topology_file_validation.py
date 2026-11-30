@@ -14,6 +14,17 @@ import yaml
 from loguru import logger
 
 from src.connections.api_handler import APIHandler
+from src.graph.blocks.vlan import VirtualLan
+from src.graph.environment import Environment
+
+ESXI_MAX_ADAPTERS = 10
+"""most network adapters VMware allows on one VM; edges and ``extra_interfaces`` of an ESXi VM together stay within it"""
+
+MAX_INTERFACE_NAME_LENGTH = 32
+"""longest accepted name of an interface that is declared without a link (``extra_interfaces``)"""
+
+EXTRA_INTERFACES_KEY = "extra_interfaces"
+"""optional top-level key of the topology file: {node name: [interface name, ...]} of ESXi VMs, for interfaces no edge uses"""
 
 
 class TopologyFileValidation:
@@ -49,10 +60,16 @@ class TopologyFileValidation:
 
         self.nodes: list[dict[str, str]] = []
         self.edges: list[list[str]] = []
+        self.extra_interfaces: dict[str, list[str]] = {}
+        """Interfaces of ESXi VMs that no edge uses (optional key ``extra_interfaces``): {node name: [interface name, ...]}."""
+        self._other_content: dict = {}
+        """Top-level keys of the file this class does not know (for example ``positions``); written back unchanged by ``save``."""
 
         self._path = Path(path)
         self.__node_names = set()
         """Variable to ensure node names are unique."""
+        self.__node_images: dict[str, str] = {}
+        """Image of every node name, to find out whether a node is hosted on ESXi."""
         self.__node_map = {}
         """Variable to ensure interfaces are not used twice per node."""
         self._available_templates = self.get_available_templates()
@@ -120,10 +137,18 @@ class TopologyFileValidation:
             )
             raise TypeError(msg)
 
+        self.extra_interfaces = content.get(EXTRA_INTERFACES_KEY) or {}
+        self._other_content = {
+            key: value
+            for key, value in content.items()
+            if key not in ("nodes", "edges", EXTRA_INTERFACES_KEY)
+        }
+
         for node_group in self.nodes:
             self.__validate_node_group(node_group)
         for edge in self.edges:
             self.__validate_edges(edge)
+        self.__validate_extra_interfaces()
 
     def __validate_node_group(self, node_group: dict) -> None:
         """
@@ -203,6 +228,8 @@ class TopologyFileValidation:
             )
             raise ValueError(msg)
         self.__node_names.update(names)
+        for name in names:
+            self.__node_images[name] = node_group["image"]
 
     def __validate_edges(self, edge: list) -> None:
         """
@@ -239,6 +266,103 @@ class TopologyFileValidation:
         self.__node_map[edge[0]] = intf_list_1
         self.__node_map[edge[2]] = intf_list_2
 
+    @staticmethod
+    def check_interface_name(name: object) -> None:
+        """
+        Checks the name of an interface that is declared without a link (free text, but it becomes part of an ESXi
+        port group name and of a GNS3 port name).
+        :param name: the name to check
+        :return:
+        :raises ValueError: Is thrown when the name is not a string, is empty, has leading or trailing whitespace,
+            contains non-printable characters or is longer than ``MAX_INTERFACE_NAME_LENGTH``.
+        """
+        if not isinstance(name, str):
+            raise ValueError(
+                f"Interface name must be a string. Current type: {type(name)}"
+            )
+        if not name:
+            raise ValueError("Interface name must not be empty")
+        if name != name.strip():
+            raise ValueError(
+                f"Interface name must not start or end with whitespace: {name!r}"
+            )
+        if not name.isprintable():
+            raise ValueError(
+                f"Interface name contains unprintable characters: {name!r}"
+            )
+        if len(name) > MAX_INTERFACE_NAME_LENGTH:
+            raise ValueError(
+                f"Interface name is longer than {MAX_INTERFACE_NAME_LENGTH} characters: {name!r}"
+            )
+
+    def __validate_extra_interfaces(self) -> None:
+        """
+        Helper-methode for validate_file. Validates ``extra_interfaces``: a mapping of node name to a list of
+        interface names, only for ESXi-hosted nodes, each name valid, unique per node and not used by an edge of that
+        node (also not through the same port group, ``gi0/1`` and ``gi0-1`` collide), and together with the edges at
+        most ``ESXI_MAX_ADAPTERS`` interfaces per node.
+        :return:
+        :raises TypeError: Is thrown when the key or one of its values has the wrong type.
+        :raises ValueError: Is thrown when a node is unknown or not on ESXi, a name is invalid, used twice or the
+            adapter limit is exceeded.
+        """
+        if not isinstance(self.extra_interfaces, dict):
+            logger.error(
+                msg
+                := f"'{EXTRA_INTERFACES_KEY}' must be of type dict. Current type: {type(self.extra_interfaces)}"
+            )
+            raise TypeError(msg)
+
+        for node, interfaces in self.extra_interfaces.items():
+            if node not in self.__node_names:
+                logger.error(
+                    msg
+                    := f"Node {node!r} in '{EXTRA_INTERFACES_KEY}' is not defined in 'nodes'"
+                )
+                raise ValueError(msg)
+            if (
+                Environment.get_environment(self.__node_images[node])
+                != Environment.ON_ESXI
+            ):
+                logger.error(
+                    msg
+                    := f"Node {node!r} in '{EXTRA_INTERFACES_KEY}' is not hosted on ESXi, only ESXi VMs can have interfaces without a link"
+                )
+                raise ValueError(msg)
+            if not isinstance(interfaces, list):
+                logger.error(
+                    msg
+                    := f"'{EXTRA_INTERFACES_KEY}' of {node} must be of type list. Current type: {type(interfaces)}"
+                )
+                raise TypeError(msg)
+
+            taken = {
+                VirtualLan.port_group_name(node, used)
+                for used in self.__node_map.get(node, [])
+            }
+            for interface in interfaces:
+                try:
+                    self.check_interface_name(interface)
+                except ValueError as error:
+                    logger.error(msg := f"'{EXTRA_INTERFACES_KEY}' of {node}: {error}")
+                    raise ValueError(msg) from error
+                port_group = VirtualLan.port_group_name(node, interface)
+                if port_group in taken:
+                    logger.error(
+                        msg
+                        := f"Interface {interface} of {node} is used twice (by an edge or in '{EXTRA_INTERFACES_KEY}')"
+                    )
+                    raise ValueError(msg)
+                taken.add(port_group)
+
+            total = len(self.__node_map.get(node, [])) + len(interfaces)
+            if total > ESXI_MAX_ADAPTERS:
+                logger.error(
+                    msg
+                    := f"{node} would have {total} interfaces, VMware allows at most {ESXI_MAX_ADAPTERS} network adapters per VM"
+                )
+                raise ValueError(msg)
+
     def add_node(self, name: str, role: str, image: str) -> None:
         """
         Adds a node to self.nodes - merged into an existing node group if
@@ -270,9 +394,16 @@ class TopologyFileValidation:
                 node_group["names"].remove(name)
         self.nodes = [group for group in self.nodes if group["names"]]
         self.edges = [edge for edge in self.edges if name not in (edge[0], edge[2])]
+        self.extra_interfaces.pop(name, None)
 
     def add_edge(self, node1: str, if1: str, node2: str, if2: str) -> None:
-        """Adds an edge to self.edges. Does not validate or save."""
+        """
+        Adds an edge to self.edges. An interface of the edge that was declared without a link in ``extra_interfaces``
+        is linked now and leaves ``extra_interfaces`` (an interface is either in an edge or in ``extra_interfaces``).
+        Does not validate or save.
+        """
+        self.remove_extra_interface(node1, if1)
+        self.remove_extra_interface(node2, if2)
         self.edges.append([node1, if1, node2, if2])
 
     def remove_edge(
@@ -302,21 +433,47 @@ class TopologyFileValidation:
 
         self.edges = [edge for edge in self.edges if not matches(edge)]
 
+    def add_extra_interface(self, node: str, interface: str) -> None:
+        """Adds an interface without a link to ``extra_interfaces``. Does not validate or save."""
+        self.extra_interfaces.setdefault(node, []).append(interface)
+
+    def remove_extra_interface(self, node: str, interface: str) -> None:
+        """
+        Removes an interface without a link from ``extra_interfaces`` (the node's entry is dropped when it becomes
+        empty). Does not validate or save.
+        """
+        remaining = [
+            name for name in self.extra_interfaces.get(node, []) if name != interface
+        ]
+        if remaining:
+            self.extra_interfaces[node] = remaining
+        else:
+            self.extra_interfaces.pop(node, None)
+
+    def as_dict(self) -> dict:
+        """
+        The content as it is written to a file: ``nodes`` and ``edges``, ``extra_interfaces`` only when there is any
+        (a file without interfaces of that kind keeps exactly its old shape), then every other top-level key the file
+        had, unchanged.
+        :return: The content as a dictionary.
+        """
+        content: dict = {"nodes": self.nodes, "edges": self.edges}
+        if self.extra_interfaces:
+            content[EXTRA_INTERFACES_KEY] = self.extra_interfaces
+        content.update(self._other_content)
+        return content
+
     def save(self) -> None:
         """
-        Writes self.nodes/self.edges back to this instance's own path,
-        in the same {"nodes": [...], "edges": [...]} shape read_file()
-        reads. Overwrites the file in place.
+        Writes the content back to this instance's own path, in the same shape read_file() reads: ``nodes`` and
+        ``edges``, the optional ``extra_interfaces`` and every unknown top-level key the file had (see ``as_dict``).
+        Overwrites the file in place.
         :return:
         :raises RuntimeError: Is thrown when an error occurs while trying to write the YAML-file.
         """
         try:
             with open(self._path, "w") as file:
-                yaml.safe_dump(
-                    {"nodes": self.nodes, "edges": self.edges},
-                    file,
-                    sort_keys=False,
-                )
+                yaml.safe_dump(self.as_dict(), file, sort_keys=False)
         except Exception as e:
             logger.error(msg := f"Error writing file: {self._path}")
             raise RuntimeError(msg) from e

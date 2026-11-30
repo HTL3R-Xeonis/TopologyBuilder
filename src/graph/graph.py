@@ -22,11 +22,19 @@ class Graph:
     Object which represents a graph of nodes.
     """
 
-    def __init__(self, nodes: list[dict[str, str]], edges: list[list[str]]):
+    def __init__(
+        self,
+        nodes: list[dict[str, str]],
+        edges: list[list[str]],
+        extra_interfaces: dict[str, list[str]] | None = None,
+    ):
         """
         :param nodes: dict of nodes from the config file
         :param edges: list of edges from the config file
+        :param extra_interfaces: interfaces of ESXi VMs that no edge uses, as {node name: [interface name, ...]} (the
+            optional key ``extra_interfaces`` of the config file). They are created after the edges, without a neighbour.
         :raises ValueError: Is thrown when the image is not found on ESXi or GNS3. May also be thrown when an interface already exists with the given name on the node or too many interfaces with a vlan were created.
+            Is also thrown when an extra interface belongs to a node that is not hosted on ESXi, or to an unknown node.
         """
 
         self._nodes: dict[str, GenericNode] = {}
@@ -35,6 +43,10 @@ class Graph:
         ]
         self._build_nodes(nodes)
         self._build_edges(edges)
+        self._extra_interfaces: dict[str, list[str]] = {
+            node: list(names) for node, names in (extra_interfaces or {}).items()
+        }
+        self._build_extra_interfaces(self._extra_interfaces)
         self._ensure_esxi_interfaces()
         self._assign_vlans()
 
@@ -47,6 +59,16 @@ class Graph:
         :return: Returns a copy of this attribute
         """
         return list(self._edges)
+
+    @property
+    def extra_interfaces(self) -> dict[str, list[str]]:
+        """
+        The interfaces that were declared without a link (``extra_interfaces`` of the config file), as {node name: [interface
+        name, ...]}. An interface of this dict can be linked later in the config file; this attribute only says what the file
+        declared, ``Interface.neighbour`` says whether an interface is linked.
+        :return: Returns a copy of this attribute
+        """
+        return {node: list(names) for node, names in self._extra_interfaces.items()}
 
     @property
     def nodes(self) -> dict[str, GenericNode]:
@@ -97,10 +119,49 @@ class Graph:
             if_1.connect_to(node_2, if_2)
             if_2.connect_to(node_1, if_1)
 
+    def _build_extra_interfaces(self, extra_interfaces: dict[str, list[str]]) -> None:
+        """
+        Creates the interfaces the config file declares without a link on their nodes. They have no neighbour, so
+        ``_assign_vlans`` gives each its own VLAN (port group ``<node>_<interface>``) like any other unconnected ESXi
+        interface, and the VM gets a network adapter for it.
+        :param extra_interfaces: {node name: [interface name, ...]}
+        :return:
+        :raises ValueError: Is thrown when the node does not exist or is not hosted on ESXi, when an interface of that
+            name already exists on the node (from an edge or twice in the list), or when its port group name would be the
+            one of another interface of the node (``gi0/1`` and ``gi0-1``).
+        """
+        for node_name, interface_names in extra_interfaces.items():
+            node = self.nodes.get(node_name)
+            if node is None:
+                logger.error(
+                    msg := f"Node {node_name} of extra_interfaces not found in graph"
+                )
+                raise ValueError(msg)
+            if node.env != Environment.ON_ESXI:
+                logger.error(
+                    msg
+                    := f"Node {node_name} is not hosted on ESXi, only ESXi VMs can have interfaces without a link"
+                )
+                raise ValueError(msg)
+            for interface_name in interface_names:
+                port_group = VirtualLan.port_group_name(node_name, interface_name)
+                if any(
+                    VirtualLan.port_group_name(node_name, existing) == port_group
+                    for existing in node.interfaces
+                    if existing != interface_name
+                ):
+                    logger.error(
+                        msg
+                        := f"Interface {interface_name} of {node_name} would share the port group {port_group} with another interface"
+                    )
+                    raise ValueError(msg)
+                node.add_interface(interface_name)
+
     def _ensure_esxi_interfaces(self) -> None:
         """
-        Gives every ESXi-hosted node that has no interface at all (no edge in the config file touches it) one default
-        interface, so that it still gets a network adapter on a port group of its own and a Cloud node on GNS3: the VM
+        Gives every ESXi-hosted node that has no interface at all (no edge in the config file touches it, and no
+        ``extra_interfaces`` entry either - an extra interface already is the VM's adapter, no ``eth0`` is added next to
+        it) one default interface, so that it still gets a network adapter on a port group of its own and a Cloud node on GNS3: the VM
         is then reachable from GNS3 and a link to it can be added later without redeploying the VM. Without it such a VM
         would have no adapter and no Cloud node. Nodes with at least one edge are left as they are.
         :return:

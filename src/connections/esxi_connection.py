@@ -18,7 +18,8 @@ from .generic_connection import GenericConnection
 
 if TYPE_CHECKING:
     from src.graph import Graph
-    from src.graph.blocks import GenericNode, VirtualLan
+    from src.graph.blocks import GenericNode
+    from src.graph.blocks.vlan import VirtualLan
 
 from src.settings import Settings, Verbosity
 from src.settings.settings import clamp_ova_deploy_parallel
@@ -1011,6 +1012,10 @@ class ESXiConnection(GenericConnection):
         import, and nothing revisited them afterwards. Confirmed live:
         a VM linked in after its own initial deploy had zero non-
         loopback interfaces in the guest, even across a reboot.
+        An interface that had no link (``extra_interfaces``) has its adapter on its own port group ``<node>_<interface>``.
+        When a direct ESXi-to-ESXi link gives it the VLAN of the other end, that adapter is edited to the shared port group
+        (``ReconfigVM_Task`` with ``edit``, the MAC and the guest's link stay) instead of a second adapter being added
+        and the first one left behind; the then unused port group is deleted afterwards (best effort).
         Adds a vmxnet3 adapter per missing interface via ReconfigVM_Task
         - the guest needs VMware Tools (already a hard requirement for
         this project's guest-ops config-push) to recognize a hot-added
@@ -1023,8 +1028,17 @@ class ESXiConnection(GenericConnection):
         :raises ValueError: if an interface has no VLAN assigned (a graph-construction bug)
         :raises RuntimeError: if the reconfigure task fails
         """
+        from src.graph.blocks.vlan import VirtualLan
+
         already_wired = set(self.get_vm_network_names(vm))
+        wanted_names = {
+            interface.vlan.name
+            for interface in node.interfaces.values()
+            if interface.vlan is not None
+        }
         device_changes = []
+        added = 0
+        repointed: list[str] = []
         for interface in node.interfaces.values():
             if interface.vlan is None:
                 logger.error(
@@ -1034,6 +1048,34 @@ class ESXiConnection(GenericConnection):
                 raise ValueError(msg)
             if interface.vlan.name in already_wired:
                 continue
+
+            # An interface that had no link has an adapter on its own port group "<node>_<interface>". A direct
+            # ESXi-to-ESXi link then gives it the VLAN of the other end, so the adapter has to be moved over instead of a
+            # second one being added next to the lone one.
+            own_name = VirtualLan.port_group_name(node.name, interface.name)
+            lone_device = (
+                self._find_vm_nic(vm, own_name)
+                if own_name != interface.vlan.name
+                and own_name in already_wired
+                and own_name not in wanted_names
+                and own_name not in repointed
+                else None
+            )
+            if lone_device is not None:
+                lone_device.backing = (
+                    vim.vm.device.VirtualEthernetCard.NetworkBackingInfo(
+                        deviceName=interface.vlan.name
+                    )
+                )
+                device_changes.append(
+                    vim.vm.device.VirtualDeviceSpec(
+                        operation=vim.vm.device.VirtualDeviceSpec.Operation.edit,
+                        device=lone_device,
+                    )
+                )
+                repointed.append(own_name)
+                continue
+
             nic = vim.vm.device.VirtualVmxnet3()
             nic.backing = vim.vm.device.VirtualEthernetCard.NetworkBackingInfo(
                 deviceName=interface.vlan.name
@@ -1048,6 +1090,7 @@ class ESXiConnection(GenericConnection):
                     device=nic,
                 )
             )
+            added += 1
 
         if not device_changes:
             return
@@ -1055,18 +1098,86 @@ class ESXiConnection(GenericConnection):
         if Settings.IS_DRY_RUN:
             Verbosity.volumatic_print(
                 Verbosity.NORMAL,
-                f"Would attach {len(device_changes)} missing network "
-                f"adapter(s) to existing VM {node.name}",
+                f"Would attach {added} missing and move {len(repointed)} network "
+                f"adapter(s) of existing VM {node.name}",
             )
             return
 
         Verbosity.volumatic_print(
             Verbosity.NORMAL,
-            f"Attaches {len(device_changes)} missing network adapter(s) "
-            f"to existing VM {node.name}",
+            f"Attaches {added} missing and moves {len(repointed)} network "
+            f"adapter(s) of existing VM {node.name}",
         )
         spec = vim.vm.ConfigSpec(deviceChange=device_changes)
         self._wait_for_task(vm.ReconfigVM_Task(spec=spec))
+
+        for name in repointed:
+            # the port group of the moved adapter is unused now; it is only housekeeping, a failure must not fail the deploy
+            try:
+                self.delete_port_group(name)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Could not delete the unused port group {name}: {exc}")
+
+    @staticmethod
+    def _find_vm_nic(
+        vm: vim.VirtualMachine, port_group_name: str
+    ) -> vim.vm.device.VirtualEthernetCard | None:
+        """
+        The VM's Ethernet adapter that is connected to the given port group.
+        :param vm: the VM to inspect
+        :param port_group_name: name of the port group
+        :return: the adapter, None if the VM has none on that port group
+        """
+        for device in vm.config.hardware.device:
+            if (
+                isinstance(device, vim.vm.device.VirtualEthernetCard)
+                and getattr(device.backing, "deviceName", None) == port_group_name
+            ):
+                return device
+        return None
+
+    def remove_vm_network_adapters(
+        self, vm: vim.VirtualMachine, port_group_names: list[str]
+    ) -> int:
+        """
+        Removes the VM's Ethernet adapters that are connected to one of the given port groups, with one
+        ``ReconfigVM_Task``. VMware allows this while the VM runs (hot-remove of a vmxnet3 adapter); without VMware Tools
+        or ACPI hot-plug support in the guest it can fail, which then surfaces as a RuntimeError. Adapters on other port
+        groups are never touched, and a port group the VM has no adapter on is skipped.
+        :param vm: the VM to remove adapters from
+        :param port_group_names: port group names whose adapters are removed
+        :return: the number of adapters removed (0 in a dry run)
+        :raises RuntimeError: Is thrown when the reconfigure task fails.
+        """
+        if Settings.ONLY_ON_GNS3:
+            return 0
+        device_changes = []
+        for name in port_group_names:
+            device = self._find_vm_nic(vm, name)
+            if device is None:
+                continue
+            device_changes.append(
+                vim.vm.device.VirtualDeviceSpec(
+                    operation=vim.vm.device.VirtualDeviceSpec.Operation.remove,
+                    device=device,
+                )
+            )
+        if not device_changes:
+            return 0
+        if Settings.IS_DRY_RUN:
+            Verbosity.volumatic_print(
+                Verbosity.NORMAL,
+                f"Would remove {len(device_changes)} network adapter(s) of VM {vm.name}",
+            )
+            return 0
+        Verbosity.volumatic_print(
+            Verbosity.NORMAL,
+            f"Removes {len(device_changes)} network adapter(s) of VM {vm.name}",
+        )
+        self._wait_for_task(
+            vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(deviceChange=device_changes))
+        )
+        return len(device_changes)
 
     @staticmethod
     def _wait_for_task(task: vim.Task) -> None:

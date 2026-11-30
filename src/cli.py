@@ -193,7 +193,7 @@ def _generate_topology(prompt: str, output_path: Path) -> Graph:
         tmp_path.replace(output_path)
         typer.secho(f"Wrote generated topology to {output_path}", fg=typer.colors.GREEN)
 
-        graph = Graph(validator.nodes, validator.edges)
+        graph = Graph(validator.nodes, validator.edges, validator.extra_interfaces)
         graph.visualize()
         return graph
 
@@ -291,7 +291,7 @@ def visualize(
     validator = TopologyFileValidation(Settings.TOPOLOGY_FILE)
     validator.validate_file()
 
-    graph = Graph(validator.nodes, validator.edges)
+    graph = Graph(validator.nodes, validator.edges, validator.extra_interfaces)
 
     if detailed:
         print(repr(graph))
@@ -366,7 +366,7 @@ def deploy(
     validator = TopologyFileValidation(Settings.TOPOLOGY_FILE)
     validator.validate_file()
 
-    graph = Graph(validator.nodes, validator.edges)
+    graph = Graph(validator.nodes, validator.edges, validator.extra_interfaces)
 
     orchestrator = _make_orchestrator()
 
@@ -490,7 +490,7 @@ def destroy(
     validator = TopologyFileValidation(Settings.TOPOLOGY_FILE)
     validator.validate_file()
 
-    graph = Graph(validator.nodes, validator.edges)
+    graph = Graph(validator.nodes, validator.edges, validator.extra_interfaces)
 
     orchestrator = _make_orchestrator()
     orchestrator.destroy_graph(graph, _resolve_project_name())
@@ -553,7 +553,7 @@ def verify(
     validator = TopologyFileValidation(Settings.TOPOLOGY_FILE)
     validator.validate_file()
 
-    graph = Graph(validator.nodes, validator.edges)
+    graph = Graph(validator.nodes, validator.edges, validator.extra_interfaces)
 
     orchestrator = _make_orchestrator()
     project_name = _resolve_project_name()
@@ -646,7 +646,7 @@ def orphans(
     validator = TopologyFileValidation(Settings.TOPOLOGY_FILE)
     validator.validate_file()
 
-    graph = Graph(validator.nodes, validator.edges)
+    graph = Graph(validator.nodes, validator.edges, validator.extra_interfaces)
 
     orchestrator = _make_orchestrator()
     project_name = _resolve_project_name()

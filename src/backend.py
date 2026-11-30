@@ -20,8 +20,10 @@ from loguru import logger
 from src.connections.gns3_connection import GNS3Connection
 from src.graph import Environment, Graph
 from src.graph.blocks.generic_node import GenericNode
+from src.graph.blocks.vlan import VirtualLan
+from src.graph.graph import DEFAULT_ESXI_INTERFACE
 from src.settings import Settings
-from src.topology_file_validation import TopologyFileValidation
+from src.topology_file_validation import ESXI_MAX_ADAPTERS, TopologyFileValidation
 from src.vm_orchestrator.vm_orchestrator import VMOrchestrator
 
 
@@ -76,7 +78,9 @@ class TopologyBackend:
     def _load(self, topology_file: str) -> tuple[TopologyFileValidation, Graph]:
         validator = TopologyFileValidation(topology_file)
         validator.validate_file()
-        return validator, Graph(validator.nodes, validator.edges)
+        return validator, Graph(
+            validator.nodes, validator.edges, validator.extra_interfaces
+        )
 
     def _set_project_name(self, topology_file: str) -> str:
         """
@@ -114,14 +118,14 @@ class TopologyBackend:
         fd, tmp_path = tempfile.mkstemp(suffix=".yaml")
         try:
             with os.fdopen(fd, "w") as file:
-                yaml.safe_dump(
-                    {"nodes": validator.nodes, "edges": validator.edges},
-                    file,
-                    sort_keys=False,
-                )
+                yaml.safe_dump(validator.as_dict(), file, sort_keys=False)
             tmp_validator = TopologyFileValidation(tmp_path)
             tmp_validator.validate_file()
-            return Graph(tmp_validator.nodes, tmp_validator.edges)
+            return Graph(
+                tmp_validator.nodes,
+                tmp_validator.edges,
+                tmp_validator.extra_interfaces,
+            )
         finally:
             os.unlink(tmp_path)
 
@@ -153,7 +157,11 @@ class TopologyBackend:
                 file.write(topology_yaml_text)
             tmp_validator = TopologyFileValidation(tmp_path)
             tmp_validator.validate_file()
-            graph = Graph(tmp_validator.nodes, tmp_validator.edges)
+            graph = Graph(
+                tmp_validator.nodes,
+                tmp_validator.edges,
+                tmp_validator.extra_interfaces,
+            )
         finally:
             os.unlink(tmp_path)
 
@@ -230,6 +238,126 @@ class TopologyBackend:
         self._orchestrator.deploy_graph(
             graph, self._gns3_username, self._gns3_password, incremental=True
         )
+
+        validator.save()
+
+    def _esxi_node(self, graph: Graph, node: str, topology_file: str) -> GenericNode:
+        """
+        :raises ValueError: if the node does not exist or is not an ESXi VM (only those can have interfaces without a link).
+        """
+        found = graph.nodes.get(node)
+        if found is None:
+            raise ValueError(f"no node named {node!r} in {topology_file}")
+        if found.env != Environment.ON_ESXI:
+            raise ValueError(
+                f"node {node!r} is not an ESXi VM, only ESXi VMs can have an interface without a link"
+            )
+        return found
+
+    @staticmethod
+    def _edge_interfaces(validator: TopologyFileValidation, node: str) -> list[str]:
+        """The interface names of ``node`` that an edge of the topology file uses."""
+        names = []
+        for edge in validator.edges:
+            if edge[0] == node:
+                names.append(edge[1])
+            if edge[2] == node:
+                names.append(edge[3])
+        return names
+
+    def add_interface(self, topology_file: str, node: str, interface: str) -> None:
+        """
+        Gives an ESXi VM a network interface that has no link (yet): a vmxnet3 adapter is hot-added to the VM (it keeps
+        running, see ESXiConnection._ensure_vm_nics), connected to its own isolated port group ``<node>_<interface>``,
+        and the VM's Cloud node on GNS3 gets a port for it like for any other unconnected ESXi interface. Only after a
+        successful deploy the interface is written to ``extra_interfaces`` of the topology YAML (see add_link: a failed
+        deploy leaves the file unchanged). A link to the interface can be added later with add_link.
+        A VM that only has the implicit default interface (no edge, no extra interface: it shows up as ``eth0`` in the
+        graph without being in the file) keeps that adapter: the default is written to ``extra_interfaces`` together
+        with the new interface, because the graph no longer adds it once another interface exists.
+        :param topology_file: path to the topology YAML file
+        :param node: name of the ESXi VM
+        :param interface: free text name of the new interface (see TopologyFileValidation.check_interface_name)
+        :return:
+        :raises ValueError: if the node does not exist or is not an ESXi VM, the name is empty or invalid, the name is
+            already used (by an edge or an extra interface of the node, also through the same port group), or the VM would get more than
+            10 network adapters.
+        :raises RuntimeError: propagated from VMOrchestrator.deploy_graph on deploy failure.
+        """
+        validator, graph = self._load(topology_file)
+        esxi_node = self._esxi_node(graph, node, topology_file)
+        TopologyFileValidation.check_interface_name(interface)
+
+        in_use = self._edge_interfaces(
+            validator, node
+        ) + validator.extra_interfaces.get(node, [])
+        wanted = VirtualLan.port_group_name(node, interface)
+        if any(VirtualLan.port_group_name(node, name) == wanted for name in in_use):
+            raise ValueError(f"interface {interface!r} of {node!r} is already in use")
+
+        implicit_default = not in_use and DEFAULT_ESXI_INTERFACE in esxi_node.interfaces
+        adapters = len(in_use) + 1 + (1 if implicit_default else 0)
+        if implicit_default and interface == DEFAULT_ESXI_INTERFACE:
+            adapters -= 1
+        if adapters > ESXI_MAX_ADAPTERS:
+            raise ValueError(
+                f"{node!r} would have {adapters} network adapters, VMware allows at most {ESXI_MAX_ADAPTERS} per VM"
+            )
+
+        if implicit_default and interface != DEFAULT_ESXI_INTERFACE:
+            validator.add_extra_interface(node, DEFAULT_ESXI_INTERFACE)
+        validator.add_extra_interface(node, interface)
+        graph = self._validate_and_build_graph(validator)
+
+        self._set_project_name(topology_file)
+        self._orchestrator.deploy_graph(
+            graph, self._gns3_username, self._gns3_password, incremental=True
+        )
+
+        validator.save()
+
+    def remove_interface(self, topology_file: str, node: str, interface: str) -> None:
+        """
+        Removes an interface without a link from an ESXi VM: the incremental deploy of the graph without it runs first
+        (the GNS3 VM's VLAN subinterface of that port group goes away, see add_node's docstring for that caveat), then the
+        VM's network adapter is hot-removed (the VM keeps running) and the now unused port group ``<node>_<interface>`` is
+        deleted (VMOrchestrator.remove_esxi_interface), and only then the interface leaves ``extra_interfaces`` of the
+        topology YAML, so a failure leaves the file unchanged and the call can simply be repeated. The Cloud node of the
+        VM in GNS3 keeps its (now unused) port, as it does after remove_link.
+        :param topology_file: path to the topology YAML file
+        :param node: name of the ESXi VM
+        :param interface: name of the interface to remove
+        :return:
+        :raises ValueError: if the node does not exist or is not an ESXi VM, the interface is not an interface without a
+            link of that node (not found, or an edge still uses it - remove the link with remove_link first), or the VM would be left without any interface.
+        :raises RuntimeError: propagated from VMOrchestrator.deploy_graph on deploy failure, or when the adapter cannot be removed from the VM.
+        """
+        validator, graph = self._load(topology_file)
+        esxi_node = self._esxi_node(graph, node, topology_file)
+
+        if interface in self._edge_interfaces(validator, node):
+            raise ValueError(
+                f"interface {interface!r} of {node!r} is still used by a link, remove the link first"
+            )
+        extras = validator.extra_interfaces.get(node, [])
+        if interface not in extras:
+            raise ValueError(
+                f"{node!r} has no interface {interface!r} without a link in {topology_file}"
+            )
+        if len(extras) + len(self._edge_interfaces(validator, node)) <= 1:
+            raise ValueError(
+                f"{interface!r} is the only interface of {node!r}, a VM keeps at least one network adapter"
+            )
+
+        port_group = esxi_node.interfaces[interface].vlan.name
+        validator.remove_extra_interface(node, interface)
+        graph = self._validate_and_build_graph(validator)
+
+        self._set_project_name(topology_file)
+        self._orchestrator.deploy_graph(
+            graph, self._gns3_username, self._gns3_password, incremental=True
+        )
+        self._orchestrator.remove_esxi_interface(graph, node, port_group)
 
         validator.save()
 

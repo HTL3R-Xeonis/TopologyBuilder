@@ -570,3 +570,206 @@ def conf_file_032() -> None:
     c.add_edge(*first)
     c.remove_edge("PC1", "PC2")  # no interfaces: every edge between the two
     assert first not in c.edges and second not in c.edges
+
+
+_EXTRA_BASE = """
+nodes:
+  - image: Ubuntu-Server
+    role: VM
+    names: [VM1, VM2]
+  - image: VPCS
+    role: PC
+    names: [PC1]
+edges:
+  - [VM1, ens160, PC1, eth0]
+"""
+
+
+def _write_topology(tmp_path, extra: str = "", base: str = _EXTRA_BASE) -> str:
+    """Writes a small topology file (two ESXi VMs, one GNS3 node) with ``extra`` appended and returns its path."""
+    target = tmp_path / "topology.yaml"
+    target.write_text(base + extra)
+    return str(target)
+
+
+@allure.title("extra_interfaces wird gelesen, fehlt der Schlüssel ist es leer")
+@allure.description(
+    "Überprüft, dass der optionale Schlüssel extra_interfaces als Attribut verfügbar ist und eine "
+    "Datei ohne ihn (altes Format) weiterhin gültig mit leerem Attribut ist"
+)
+@allure.tag("positiv-test", "config-file")
+@allure.feature("config_file")
+@allure.severity(allure.severity_level.CRITICAL)
+def conf_file_033(tmp_path) -> None:
+    from src.settings import Settings
+
+    Settings.API.LITERAL_API_VALUES = True
+    old = TopologyFileValidation(_write_topology(tmp_path))
+    old.validate_file()
+    assert old.extra_interfaces == {}
+
+    new = TopologyFileValidation(
+        _write_topology(
+            tmp_path, "extra_interfaces:\n  VM1: [eth1, eth2]\n  VM2: [a/b]\n"
+        )
+    )
+    new.validate_file()
+    assert new.extra_interfaces == {"VM1": ["eth1", "eth2"], "VM2": ["a/b"]}
+
+
+@allure.title("save erhält extra_interfaces und unbekannte Schlüssel")
+@allure.description(
+    "Überprüft den Round-Trip lesen -> ändern -> save() -> neu lesen: extra_interfaces bleibt erhalten, "
+    "ein unbekannter Top-Level-Schlüssel (positions) geht nicht verloren, und eine Datei ohne extra_interfaces "
+    "bekommt den Schlüssel auch nach dem Speichern nicht"
+)
+@allure.tag("positiv-test", "config-file")
+@allure.feature("config_file")
+@allure.severity(allure.severity_level.CRITICAL)
+def conf_file_034(tmp_path) -> None:
+    import yaml
+
+    from src.settings import Settings
+
+    Settings.API.LITERAL_API_VALUES = True
+    path = _write_topology(
+        tmp_path,
+        "extra_interfaces:\n  VM1: [eth1]\npositions:\n  VM1: [10, 20]\n",
+    )
+    c = TopologyFileValidation(path)
+    c.validate_file()
+    c.add_extra_interface("VM2", "eth0")
+    c.save()
+
+    saved = yaml.safe_load(open(path))
+    assert saved["extra_interfaces"] == {"VM1": ["eth1"], "VM2": ["eth0"]}
+    assert saved["positions"] == {"VM1": [10, 20]}
+    reloaded = TopologyFileValidation(path)
+    reloaded.validate_file()
+    assert reloaded.extra_interfaces == c.extra_interfaces
+
+    plain = TopologyFileValidation(_write_topology(tmp_path))
+    plain.validate_file()
+    plain.save()
+    assert "extra_interfaces" not in yaml.safe_load(open(path))
+
+
+@allure.title("extra_interfaces lehnt ungültige Einträge ab")
+@allure.description(
+    "Überprüft, dass validate_file() einen unbekannten Knoten, einen GNS3-Knoten, einen doppelten Namen, "
+    "einen von einer Edge belegten Namen (auch über denselben Port-Group-Namen), leere oder nicht-"
+    "textuelle Namen und mehr als 10 Interfaces je VM mit ValueError ablehnt"
+)
+@allure.tag("negativ-test", "config-file")
+@allure.feature("config_file")
+@allure.severity(allure.severity_level.CRITICAL)
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "extra_interfaces:\n  GHOST: [eth1]\n",
+        "extra_interfaces:\n  PC1: [eth1]\n",
+        "extra_interfaces:\n  VM2: [eth1, eth1]\n",
+        "extra_interfaces:\n  VM1: [ens160]\n",
+        "extra_interfaces:\n  VM2: [a/b, a-b]\n",
+        'extra_interfaces:\n  VM2: [""]\n',
+        "extra_interfaces:\n  VM2: [5]\n",
+        'extra_interfaces:\n  VM2: [" eth1"]\n',
+        "extra_interfaces:\n  VM2: [" + ", ".join(f"e{i}" for i in range(11)) + "]\n",
+        "extra_interfaces:\n  VM1: [" + ", ".join(f"e{i}" for i in range(10)) + "]\n",
+    ],
+)
+def conf_file_035(tmp_path, extra: str) -> None:
+    from src.settings import Settings
+
+    Settings.API.LITERAL_API_VALUES = True
+    c = TopologyFileValidation(_write_topology(tmp_path, extra))
+    with pytest.raises(ValueError):
+        c.validate_file()
+
+
+@allure.title("extra_interfaces erlaubt genau 10 Interfaces je VM")
+@allure.description(
+    "Überprüft die Grenze: Edges und extra_interfaces zusammen dürfen 10 Netzwerkkarten je VM ergeben"
+)
+@allure.tag("positiv-test", "config-file")
+@allure.feature("config_file")
+@allure.severity(allure.severity_level.NORMAL)
+def conf_file_036(tmp_path) -> None:
+    from src.settings import Settings
+
+    Settings.API.LITERAL_API_VALUES = True
+    names = ", ".join(f"e{i}" for i in range(9))
+    c = TopologyFileValidation(
+        _write_topology(tmp_path, f"extra_interfaces:\n  VM1: [{names}]\n")
+    )
+    c.validate_file()
+    assert len(c.extra_interfaces["VM1"]) == 9
+
+
+@allure.title("extra_interfaces mit falschem Typ wird abgelehnt")
+@allure.description(
+    "Überprüft, dass ein extra_interfaces, das kein Mapping ist, und ein Eintrag, der keine Liste ist, "
+    "mit TypeError abgelehnt werden"
+)
+@allure.tag("negativ-test", "config-file")
+@allure.feature("config_file")
+@allure.severity(allure.severity_level.NORMAL)
+@pytest.mark.parametrize(
+    "extra", ["extra_interfaces: [VM1]\n", "extra_interfaces:\n  VM1: eth1\n"]
+)
+def conf_file_037(tmp_path, extra: str) -> None:
+    from src.settings import Settings
+
+    Settings.API.LITERAL_API_VALUES = True
+    c = TopologyFileValidation(_write_topology(tmp_path, extra))
+    with pytest.raises(TypeError):
+        c.validate_file()
+
+
+@allure.title(
+    "add_edge macht eine extra-Schnittstelle zum Link, remove_node entfernt sie"
+)
+@allure.description(
+    "Überprüft, dass add_edge() eine Schnittstelle aus extra_interfaces entfernt, sobald eine Edge sie "
+    "benutzt (sonst wäre sie doppelt belegt), dass remove_extra_interface() den Knoten-Eintrag mit der "
+    "letzten Schnittstelle fallen lässt und remove_node() die Schnittstellen des Knotens mitnimmt"
+)
+@allure.tag("positiv-test", "config-file")
+@allure.feature("config_file")
+@allure.severity(allure.severity_level.CRITICAL)
+def conf_file_038(tmp_path) -> None:
+    from src.settings import Settings
+
+    Settings.API.LITERAL_API_VALUES = True
+    c = TopologyFileValidation(
+        _write_topology(
+            tmp_path, "extra_interfaces:\n  VM1: [eth1, eth2]\n  VM2: [eth1]\n"
+        )
+    )
+    c.validate_file()
+
+    c.add_edge("VM1", "eth1", "VM2", "eth1")
+    assert c.extra_interfaces == {"VM1": ["eth2"]}
+
+    c.remove_extra_interface("VM1", "eth2")
+    assert c.extra_interfaces == {}
+
+    c.add_extra_interface("VM2", "eth5")
+    c.remove_node("VM2")
+    assert c.extra_interfaces == {}
+
+
+@allure.title("check_interface_name akzeptiert freien Text, lehnt Unbrauchbares ab")
+@allure.description(
+    "Überprüft die Namensregeln für Schnittstellen ohne Link: freier Text bis 32 Zeichen ist erlaubt, "
+    "leer, nur Leerzeichen, Kontrollzeichen, zu lang und kein String nicht"
+)
+@allure.tag("positiv-test", "negativ-test", "config-file")
+@allure.feature("config_file")
+@allure.severity(allure.severity_level.NORMAL)
+def conf_file_039() -> None:
+    for good in ["eth1", "gi0/1", "Uplink 2", "x" * 32]:
+        TopologyFileValidation.check_interface_name(good)
+    for bad in ["", " ", "eth1 ", "a\tb", "x" * 33, 5, None]:
+        with pytest.raises(ValueError):
+            TopologyFileValidation.check_interface_name(bad)

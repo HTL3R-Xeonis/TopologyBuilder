@@ -6,6 +6,7 @@ and src/graph/blocks/vlan.py
 __license__ = "GNU GPLv3"
 
 import allure
+import pytest
 
 from src.graph import Graph
 from src.graph.blocks.vlan import VirtualLan
@@ -343,3 +344,125 @@ def graph_vlan_012() -> None:
     ) as create:
         assert connection.create_node(node) == {"node_id": "n"}
     create.assert_called_once_with(node, "Cloud", ports)
+
+
+@allure.title("Schnittstellen ohne Link bekommen eine eigene VLAN und Port-Group")
+@allure.description(
+    "Überprüft, dass Graph für extra_interfaces Schnittstellen ohne Nachbar anlegt, die jeweils eine eigene "
+    "VLAN mit dem Port-Group-Namen <Knoten>_<Schnittstelle> bekommen, in vlans() stehen und neben den "
+    "Schnittstellen der Edges existieren"
+)
+@allure.tag("positiv-test", "graph")
+@allure.feature("graph")
+@allure.severity(allure.severity_level.CRITICAL)
+def graph_vlan_013() -> None:
+    Settings.API.LITERAL_API_VALUES = True
+    edges = [["VM1", "ens160", "R1", "gi0/0"]]
+    graph = Graph(_NODES, edges, {"VM1": ["eth1", "wan/2"], "VM2": ["eth0"]})
+
+    vm1 = graph.nodes["VM1"]
+    assert list(vm1.interfaces) == ["ens160", "eth1", "wan/2"]
+    assert vm1.interfaces["eth1"].neighbour is None
+    assert vm1.interfaces["eth1"].vlan.name == "VM1_eth1"
+    assert vm1.interfaces["wan/2"].vlan.name == "VM1_wan-2"
+    assert graph.nodes["VM2"].interfaces["eth0"].vlan.name == "VM2_eth0"
+    assert len({id(vlan) for vlan in graph.vlans()}) == 4
+    assert len({vlan.id for vlan in graph.vlans()}) == 4
+    assert graph.extra_interfaces == {"VM1": ["eth1", "wan/2"], "VM2": ["eth0"]}
+
+
+@allure.title("Mit extra_interfaces kommt keine Standard-Schnittstelle dazu")
+@allure.description(
+    "Überprüft, dass eine ESXi-VM ohne Edge, aber mit extra_interfaces, nur diese Schnittstellen hat (kein "
+    "zusätzliches eth0), dass sie ohne beides weiterhin das Standard-eth0 bekommt, und dass ein Graph ohne "
+    "den Parameter sich wie bisher verhält"
+)
+@allure.tag("positiv-test", "graph")
+@allure.feature("graph")
+@allure.severity(allure.severity_level.CRITICAL)
+def graph_vlan_014() -> None:
+    Settings.API.LITERAL_API_VALUES = True
+    with_extra = Graph(_NODES, [], {"VM1": ["eth1"]})
+    assert list(with_extra.nodes["VM1"].interfaces) == ["eth1"]
+    assert list(with_extra.nodes["VM2"].interfaces) == ["eth0"]
+
+    without = Graph(_NODES, [])
+    assert list(without.nodes["VM1"].interfaces) == ["eth0"]
+    assert without.extra_interfaces == {}
+
+
+@allure.title("Ungültige extra_interfaces lassen den Graph mit ValueError scheitern")
+@allure.description(
+    "Überprüft, dass Graph einen Knoten, der nicht auf ESXi liegt, einen unbekannten Knoten, einen Namen, den "
+    "eine Edge schon benutzt, einen doppelten Namen und zwei Namen mit demselben Port-Group-Namen "
+    "(gi0/1 und gi0-1) mit einer ValueError ablehnt"
+)
+@allure.tag("negativ-test", "graph")
+@allure.feature("graph")
+@allure.severity(allure.severity_level.CRITICAL)
+def graph_vlan_015() -> None:
+    Settings.API.LITERAL_API_VALUES = True
+    edges = [["VM1", "ens160", "R1", "gi0/0"]]
+    for extra, message in [
+        ({"R1": ["eth1"]}, "not hosted on ESXi"),
+        ({"GHOST": ["eth1"]}, "not found"),
+        ({"VM1": ["ens160"]}, "already exists"),
+        ({"VM2": ["eth1", "eth1"]}, "already exists"),
+        ({"VM2": ["gi0/1", "gi0-1"]}, "share the port group"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            Graph(_NODES, edges, extra)
+
+
+@allure.title(
+    "Cloud-Port und VLAN-Unterschnittstelle entstehen auch für eine Schnittstelle ohne Link"
+)
+@allure.description(
+    "Überprüft, dass eine Schnittstelle ohne Link wie jede unverbundene ESXi-Schnittstelle einen Port im "
+    "Cloud-Knoten und eine VLAN-Unterschnittstelle auf der GNS3-VM bekommt"
+)
+@allure.tag("positiv-test", "graph")
+@allure.feature("graph")
+@allure.severity(allure.severity_level.CRITICAL)
+def graph_vlan_016() -> None:
+    from src.connections import GNS3Connection
+    from src.vm_orchestrator.gns3_vm_interface_setup import GNS3VMInterfaceSetup
+
+    Settings.API.LITERAL_API_VALUES = True
+    edges = [["VM1", "ens160", "R1", "gi0/0"]]
+    graph = Graph(_NODES, edges, {"VM1": ["eth1"]})
+    node = graph.nodes["VM1"]
+
+    ports = GNS3Connection._create_ports_mapping(node)
+    assert [port["name"] for port in ports] == ["ens160", "eth1"]
+    assert ports[1]["interface"] == node.interfaces["eth1"].vlan.subinterface_name
+    expected = GNS3VMInterfaceSetup.expected_subinterfaces(graph)
+    assert node.interfaces["eth1"].vlan.subinterface_name in expected
+
+
+@allure.title(
+    "Ein Link auf eine Schnittstelle ohne Link: GNS3 behält die VLAN, ESXi-ESXi teilt sie"
+)
+@allure.description(
+    "Überprüft, dass der Link zu einem GNS3-Knoten die eigene VLAN <Knoten>_<Schnittstelle> der Schnittstelle "
+    "behält (nichts wandert), und dass bei einem direkten ESXi-ESXi-Link beide Seiten eine gemeinsame VLAN "
+    "bekommen"
+)
+@allure.tag("positiv-test", "graph")
+@allure.feature("graph")
+@allure.severity(allure.severity_level.CRITICAL)
+def graph_vlan_017() -> None:
+    Settings.API.LITERAL_API_VALUES = True
+    before = Graph(_NODES, [], {"VM1": ["eth1"], "VM2": ["eth1"]})
+    to_gns3 = Graph(_NODES, [["VM1", "eth1", "R1", "gi0/0"]], {"VM2": ["eth1"]})
+    assert (
+        to_gns3.nodes["VM1"].interfaces["eth1"].vlan.name
+        == before.nodes["VM1"].interfaces["eth1"].vlan.name
+        == "VM1_eth1"
+    )
+
+    direct = Graph(_NODES, [["VM1", "eth1", "VM2", "eth1"]])
+    assert (
+        direct.nodes["VM1"].interfaces["eth1"].vlan
+        is direct.nodes["VM2"].interfaces["eth1"].vlan
+    )

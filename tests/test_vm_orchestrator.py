@@ -2259,3 +2259,85 @@ def vm_orchestrator_063() -> None:
     start.assert_not_called()
     assert "Could not re-open the GNS3 project" in actions[1]
     assert "gns3 down" in actions[1]
+
+
+def _graph_with_vm(*extra: str) -> Graph:
+    Settings.API.LITERAL_API_VALUES = True
+    return Graph(
+        [{"image": "Ubuntu-Server", "role": "VM", "names": ["VM1"]}],
+        [],
+        {"VM1": list(extra)} if extra else None,
+    )
+
+
+@allure.title(
+    "remove_esxi_interface entfernt die Karte der VM und löscht die Port-Group"
+)
+@allure.description(
+    "Überprüft, dass für eine aus dem Graph verschwundene Schnittstelle zuerst die Netzwerkkarte auf deren "
+    "Port-Group von der VM entfernt und danach die Port-Group gelöscht wird"
+)
+@allure.tag("positiv-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_064() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    vm = MagicMock()
+    esxi_connection.get_vm.return_value = vm
+    graph = _graph_with_vm("eth0")
+
+    orchestrator.remove_esxi_interface(graph, "VM1", "VM1_eth1")
+
+    esxi_connection.remove_vm_network_adapters.assert_called_once_with(vm, ["VM1_eth1"])
+    esxi_connection.delete_port_group.assert_called_once_with("VM1_eth1")
+
+
+@allure.title(
+    "remove_esxi_interface rührt keine Karte an, deren Port-Group im Graph noch vorkommt"
+)
+@allure.description(
+    "Überprüft, dass nichts entfernt und nichts gelöscht wird, wenn der Port-Group-Name noch zu einer "
+    "Schnittstelle des übergebenen Graphen gehört"
+)
+@allure.tag("negativ-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_065() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    graph = _graph_with_vm("eth0", "eth1")
+
+    orchestrator.remove_esxi_interface(graph, "VM1", "VM1_eth1")
+
+    esxi_connection.get_vm.assert_not_called()
+    esxi_connection.remove_vm_network_adapters.assert_not_called()
+    esxi_connection.delete_port_group.assert_not_called()
+
+
+@allure.title(
+    "remove_esxi_interface ist wiederholbar und verträgt eine nicht löschbare Port-Group"
+)
+@allure.description(
+    "Überprüft, dass eine fehlende VM kein Fehler ist (nur die Port-Group wird bereinigt), und dass ein Fehler "
+    "beim Löschen der Port-Group nur protokolliert wird, ein Fehler beim Entfernen der Karte aber nicht"
+)
+@allure.tag("negativ-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.NORMAL)
+def vm_orchestrator_066() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    graph = _graph_with_vm("eth0")
+
+    esxi_connection.get_vm.return_value = None
+    orchestrator.remove_esxi_interface(graph, "VM1", "VM1_eth1")
+    esxi_connection.remove_vm_network_adapters.assert_not_called()
+    esxi_connection.delete_port_group.assert_called_once_with("VM1_eth1")
+
+    esxi_connection.get_vm.return_value = MagicMock()
+    esxi_connection.delete_port_group.side_effect = RuntimeError("in use")
+    orchestrator.remove_esxi_interface(graph, "VM1", "VM1_eth1")  # only logged
+
+    esxi_connection.remove_vm_network_adapters.side_effect = RuntimeError(
+        "no hot-remove"
+    )
+    with pytest.raises(RuntimeError, match="no hot-remove"):
+        orchestrator.remove_esxi_interface(graph, "VM1", "VM1_eth1")

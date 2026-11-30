@@ -16,7 +16,7 @@ class VirtualLan:
 
         :raise ValueError: Is thrown when the vlan_id exceeds the limit of 4093. The vlan_id is automatically incremented with the creation of this object.
         """
-        self._name: str = f"{node_name}_{interface_name.replace('/', '-')}"
+        self._name: str = self.port_group_name(node_name, interface_name)
 
         if VirtualLan._vlan_id >= 4094:
             logger.error(
@@ -27,6 +27,18 @@ class VirtualLan:
 
         self._vlan_id: int = VirtualLan._vlan_id
         VirtualLan._vlan_id += 1
+
+    @staticmethod
+    def port_group_name(node_name: str, interface_name: str) -> str:
+        """
+        The ESXi port group name of an interface that has a VLAN of its own: ``<node>_<interface>`` with every ``/``
+        of the interface name replaced by ``-`` (so ``gi0/1`` becomes ``gi0-1``). Two interfaces of one node whose
+        names differ only in ``/`` versus ``-`` therefore end up on the same port group.
+        :param node_name: Name of the node that owns the interface.
+        :param interface_name: Name of the interface.
+        :return: The port group name.
+        """
+        return f"{node_name}_{interface_name.replace('/', '-')}"
 
     @classmethod
     def reset(cls) -> None:

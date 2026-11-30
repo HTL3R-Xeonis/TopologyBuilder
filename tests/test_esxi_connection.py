@@ -2118,3 +2118,229 @@ def esxi_connection_081() -> None:
 
     with pytest.raises(RuntimeError, match="Multiple managed ESXi VMs match 'PC4'"):
         conn.get_vm("PC4")
+
+
+def _nic(name: str, port_group: str):
+    """A real vmxnet3 adapter object wired to ``port_group``, as it appears in ``vm.config.hardware.device``."""
+    from pyVmomi import vim
+
+    nic = vim.vm.device.VirtualVmxnet3()
+    nic.backing = vim.vm.device.VirtualEthernetCard.NetworkBackingInfo(
+        deviceName=port_group
+    )
+    nic.macAddress = name
+    return nic
+
+
+def _vm_with_nics(*port_groups: str):
+    """A mocked VM whose ReconfigVM_Task succeeds and that has one adapter per port group."""
+    from pyVmomi import vim
+
+    vm = MagicMock()
+    vm.name = "VM1"
+    vm.config.hardware.device = [
+        _nic(f"mac{index}", port_group) for index, port_group in enumerate(port_groups)
+    ]
+    task = MagicMock()
+    task.info.state = vim.TaskInfo.State.success
+    vm.ReconfigVM_Task.return_value = task
+    return vm
+
+
+def _ensure(conn, vm, node) -> None:
+    conn.get_vm_network_names = MagicMock(
+        return_value=[device.backing.deviceName for device in vm.config.hardware.device]
+    )
+    conn.delete_port_group = MagicMock()
+    conn._ensure_vm_nics(vm, node)
+
+
+@allure.title(
+    "_ensure_vm_nics hängt die Karte einer Schnittstelle ohne Link um, statt eine zweite anzulegen"
+)
+@allure.description(
+    "Überprüft, dass bei einem direkten ESXi-ESXi-Link auf eine Schnittstelle ohne Link (deren Karte auf der "
+    "eigenen Port-Group <Knoten>_<Schnittstelle> hängt, während die gemeinsame VLAN anders heißt) die vorhandene "
+    "Karte per edit auf die gemeinsame Port-Group gesetzt wird (keine add-Operation, die MAC bleibt), und die "
+    "dann unbenutzte eigene Port-Group gelöscht wird"
+)
+@allure.tag("positiv-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def esxi_connection_082() -> None:
+    from pyVmomi import vim
+
+    from src.graph import Graph
+
+    _reset_settings()
+    Settings.API.LITERAL_API_VALUES = True
+    conn = _make_esxi_connection()
+    nodes = [{"image": "Ubuntu-Server", "role": "VM", "names": ["VM1", "VM2"]}]
+    # VM1 comes first, so the shared VLAN is called VM1_eth1; VM2 only has its lone adapter on VM2_eth1
+    graph = Graph(nodes, [["VM1", "eth1", "VM2", "eth1"]])
+    assert graph.nodes["VM2"].interfaces["eth1"].vlan.name == "VM1_eth1"
+    vm = _vm_with_nics("VM2_eth1")
+
+    _ensure(conn, vm, graph.nodes["VM2"])
+
+    spec = vm.ReconfigVM_Task.call_args.kwargs["spec"]
+    assert len(spec.deviceChange) == 1
+    change = spec.deviceChange[0]
+    assert change.operation == vim.vm.device.VirtualDeviceSpec.Operation.edit
+    assert change.device.backing.deviceName == "VM1_eth1"
+    assert change.device.macAddress == "mac0"
+    conn.delete_port_group.assert_called_once_with("VM2_eth1")
+
+
+@allure.title(
+    "_ensure_vm_nics hängt nichts um, wenn keine Karte auf der eigenen Port-Group existiert"
+)
+@allure.description(
+    "Überprüft, dass bei einem direkten ESXi-ESXi-Link, dessen Schnittstelle noch keine Karte auf der eigenen "
+    "Port-Group <Knoten>_<Schnittstelle> hat, eine neue Karte hinzugefügt wird (add) und eine fremde Karte der "
+    "VM (hier auf VM2_eth2, die zu einer anderen Schnittstelle gehört) weder umgehängt noch ihre Port-Group "
+    "gelöscht wird"
+)
+@allure.tag("positiv-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def esxi_connection_083() -> None:
+    from pyVmomi import vim
+
+    from src.graph import Graph
+
+    _reset_settings()
+    Settings.API.LITERAL_API_VALUES = True
+    conn = _make_esxi_connection()
+    nodes = [{"image": "Ubuntu-Server", "role": "VM", "names": ["VM1", "VM2"]}]
+    graph = Graph(nodes, [["VM1", "eth1", "VM2", "eth1"]], {"VM2": ["eth2"]})
+    vm = _vm_with_nics("VM2_eth2")
+
+    _ensure(conn, vm, graph.nodes["VM2"])
+
+    spec = vm.ReconfigVM_Task.call_args.kwargs["spec"]
+    assert [c.operation for c in spec.deviceChange] == [
+        vim.vm.device.VirtualDeviceSpec.Operation.add
+    ]
+    assert spec.deviceChange[0].device.backing.deviceName == "VM1_eth1"
+    conn.delete_port_group.assert_not_called()
+
+
+@allure.title(
+    "_ensure_vm_nics fügt für eine neue Schnittstelle ohne Link eine Karte auf der eigenen Port-Group hinzu"
+)
+@allure.description(
+    "Überprüft, dass eine in extra_interfaces neu deklarierte Schnittstelle einer laufenden VM genau eine "
+    "add-Operation (vmxnet3 auf <Knoten>_<Schnittstelle>) auslöst, ohne die vorhandene Karte anzufassen und "
+    "ohne die VM auszuschalten"
+)
+@allure.tag("positiv-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def esxi_connection_084() -> None:
+    from pyVmomi import vim
+
+    from src.graph import Graph
+
+    _reset_settings()
+    Settings.API.LITERAL_API_VALUES = True
+    conn = _make_esxi_connection()
+    nodes = [
+        {"image": "Ubuntu-Server", "role": "VM", "names": ["VM1"]},
+        {"image": "VPCS", "role": "PC", "names": ["PC1"]},
+    ]
+    graph = Graph(nodes, [["VM1", "ens160", "PC1", "eth0"]], {"VM1": ["eth1"]})
+    vm = _vm_with_nics("VM1_ens160")
+    conn.power_off_vm = MagicMock()
+
+    _ensure(conn, vm, graph.nodes["VM1"])
+
+    spec = vm.ReconfigVM_Task.call_args.kwargs["spec"]
+    assert len(spec.deviceChange) == 1
+    assert (
+        spec.deviceChange[0].operation == vim.vm.device.VirtualDeviceSpec.Operation.add
+    )
+    assert isinstance(spec.deviceChange[0].device, vim.vm.device.VirtualVmxnet3)
+    assert spec.deviceChange[0].device.backing.deviceName == "VM1_eth1"
+    conn.power_off_vm.assert_not_called()
+    vm.PowerOffVM_Task.assert_not_called()
+
+
+@allure.title(
+    "_ensure_vm_nics lässt eine nicht löschbare Port-Group den Deploy nicht scheitern"
+)
+@allure.description(
+    "Überprüft, dass ein Fehler beim Löschen der nach dem Umhängen unbenutzten Port-Group nur protokolliert wird"
+)
+@allure.tag("negativ-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def esxi_connection_085() -> None:
+    from src.graph import Graph
+
+    _reset_settings()
+    Settings.API.LITERAL_API_VALUES = True
+    conn = _make_esxi_connection()
+    nodes = [{"image": "Ubuntu-Server", "role": "VM", "names": ["VM1", "VM2"]}]
+    graph = Graph(nodes, [["VM1", "eth1", "VM2", "eth1"]])
+    vm = _vm_with_nics("VM2_eth1")
+
+    conn.get_vm_network_names = MagicMock(return_value=["VM2_eth1"])
+    conn.delete_port_group = MagicMock(side_effect=RuntimeError("in use"))
+    conn._ensure_vm_nics(vm, graph.nodes["VM2"])
+
+    vm.ReconfigVM_Task.assert_called_once()
+
+
+@allure.title(
+    "remove_vm_network_adapters entfernt nur Karten der genannten Port-Groups"
+)
+@allure.description(
+    "Überprüft, dass genau die Karten auf den genannten Port-Groups per remove-Operation und einem einzigen "
+    "ReconfigVM_Task entfernt werden, andere Karten unberührt bleiben, eine unbekannte Port-Group übersprungen "
+    "wird und ohne passende Karte gar kein Task läuft"
+)
+@allure.tag("positiv-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def esxi_connection_086() -> None:
+    from pyVmomi import vim
+
+    _reset_settings()
+    conn = _make_esxi_connection()
+    vm = _vm_with_nics("VM1_ens160", "VM1_eth1", "VM1_eth2")
+
+    removed = conn.remove_vm_network_adapters(vm, ["VM1_eth1", "VM1_gone"])
+
+    assert removed == 1
+    spec = vm.ReconfigVM_Task.call_args.kwargs["spec"]
+    assert len(spec.deviceChange) == 1
+    change = spec.deviceChange[0]
+    assert change.operation == vim.vm.device.VirtualDeviceSpec.Operation.remove
+    assert change.device.backing.deviceName == "VM1_eth1"
+
+    vm.ReconfigVM_Task.reset_mock()
+    assert conn.remove_vm_network_adapters(vm, ["VM1_gone"]) == 0
+    vm.ReconfigVM_Task.assert_not_called()
+
+
+@allure.title("remove_vm_network_adapters ändert im Dry-Run nichts")
+@allure.description(
+    "Überprüft, dass im Dry-Run (und bei ONLY_ON_GNS3) kein ReconfigVM_Task ausgelöst wird"
+)
+@allure.tag("positiv-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def esxi_connection_087() -> None:
+    _reset_settings()
+    conn = _make_esxi_connection()
+    vm = _vm_with_nics("VM1_eth1")
+
+    Settings.IS_DRY_RUN = True
+    assert conn.remove_vm_network_adapters(vm, ["VM1_eth1"]) == 0
+    Settings.IS_DRY_RUN = False
+    Settings.ONLY_ON_GNS3 = True
+    assert conn.remove_vm_network_adapters(vm, ["VM1_eth1"]) == 0
+    _reset_settings()
+
+    vm.ReconfigVM_Task.assert_not_called()

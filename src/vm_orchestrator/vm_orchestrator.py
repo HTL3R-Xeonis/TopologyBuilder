@@ -414,6 +414,36 @@ class VMOrchestrator:
                 deleted_port_group_names.add(vlan.name)
                 self.esxi_connection.delete_port_group(vlan.name)
 
+    def remove_esxi_interface(
+        self, graph: Graph, node_name: str, port_group_name: str
+    ) -> None:
+        """
+        Removes the network adapter of an interface that has left the graph from its ESXi VM (hot-remove, the VM keeps
+        running), then deletes the port group it was connected to. An incremental deploy never removes anything, so this
+        is the explicit counterpart for ``TopologyBackend.remove_interface``.
+        The adapter is only found by its port group name, and nothing is removed when a port group of ``graph`` still has
+        that name (an adapter that belongs to an interface of the graph is never touched). A VM that does not exist (any
+        more) or has no adapter on that port group is not an error, so the call can be repeated. A port group that cannot
+        be deleted (still in use by something else) is only logged: it is housekeeping, the adapter is gone.
+        :param graph: the graph WITHOUT the removed interface
+        :param node_name: name of the ESXi VM
+        :param port_group_name: port group name of the removed interface (``<node>_<interface>``)
+        :return:
+        :raises RuntimeError: Is thrown when the adapter cannot be removed from the VM.
+        """
+        if any(vlan.name == port_group_name for vlan in graph.vlans()):
+            logger.warning(
+                f"Port group {port_group_name} still belongs to an interface of the graph - not removing it from {node_name}"
+            )
+            return
+        vm = self.esxi_connection.get_vm(node_name)
+        if vm is not None:
+            self.esxi_connection.remove_vm_network_adapters(vm, [port_group_name])
+        try:
+            self.esxi_connection.delete_port_group(port_group_name)
+        except Exception as exc:  # noqa: BLE001  # housekeeping: the adapter is already gone
+            logger.warning(f"Could not delete the port group {port_group_name}: {exc}")
+
     def destroy_graph(self, graph: Graph, project_name: str) -> None:
         """
         Tears down a previously deployed topology: deletes its ESXi-hosted
