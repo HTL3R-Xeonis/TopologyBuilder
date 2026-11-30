@@ -1328,3 +1328,119 @@ def pull_importer_079() -> None:
     assert "statusCode=403" in text
     assert "statusMessage=Forbidden" in text
     assert "http://10.0.0.1/a.ova" in text
+
+
+@allure.title(
+    "Ein langsamer, aber stetiger Pull wird nicht abgebrochen, auch wenn er länger als das alte feste Limit dauert"
+)
+@allure.description(
+    "Das Prozent steigt alle 100 s: nach 2000 s endet der Pull erfolgreich, obwohl das alte Limit 600 s betrug"
+)
+@allure.tag("positiv-test", "pull-importer")
+@allure.feature("pull_importer")
+@allure.severity(allure.severity_level.CRITICAL)
+def pull_importer_080() -> None:
+    importer = PullImporter(MagicMock())
+    lease = MagicMock()
+    states = [_running(10 * step) for step in range(1, 10)] + [_success()]
+    task = _FakeTask(*states)
+    clock = [0.0] + [200.0 * step for step in range(1, 11)]
+
+    with patch("src.pull_importer.time.monotonic", side_effect=clock):
+        importer._wait_for_pull(task, lease, 14400, sleep=lambda _: None, stall=600)
+
+
+@allure.title("Ein Pull ohne Fortschritt wird nach der Stillstandszeit abgebrochen")
+@allure.description(
+    "Das Prozent bleibt bei 42: nach mehr als 600 s ohne Änderung kommt TimeoutError mit dem Stand"
+)
+@allure.tag("negativ-test", "pull-importer")
+@allure.feature("pull_importer")
+@allure.severity(allure.severity_level.CRITICAL)
+def pull_importer_081() -> None:
+    importer = PullImporter(MagicMock())
+    task = _FakeTask(_running(42))
+
+    with (
+        patch("src.pull_importer.time.monotonic", side_effect=[0, 100, 400, 800]),
+        pytest.raises(TimeoutError, match=r"no progress for 600 s \(stuck at 42 %\)"),
+    ):
+        importer._wait_for_pull(
+            task, MagicMock(), 14400, sleep=lambda _: None, stall=600
+        )
+
+
+@allure.title(
+    "Die Stillstandszeit zählt ab dem letzten Fortschritt, nicht ab dem Start"
+)
+@allure.tag("positiv-test", "pull-importer")
+@allure.feature("pull_importer")
+@allure.severity(allure.severity_level.NORMAL)
+def pull_importer_082() -> None:
+    importer = PullImporter(MagicMock())
+    # 42 % at 500 s, then 50 % at 1000 s: never 600 s without a change, although 1000 s have passed
+    task = _FakeTask(_running(42), _running(42), _running(50), _success())
+
+    with patch("src.pull_importer.time.monotonic", side_effect=[0, 500, 1000, 1500]):
+        importer._wait_for_pull(
+            task, MagicMock(), 14400, sleep=lambda _: None, stall=600
+        )
+
+
+@allure.title(
+    "Ein Host, der nie einen Fortschritt meldet, wird nach der Stillstandszeit ab dem Start abgebrochen"
+)
+@allure.tag("negativ-test", "pull-importer")
+@allure.feature("pull_importer")
+@allure.severity(allure.severity_level.NORMAL)
+def pull_importer_083() -> None:
+    importer = PullImporter(MagicMock())
+    silent = SimpleNamespace(
+        state=vim.TaskInfo.State.running, progress=None, error=None
+    )
+    task = _FakeTask(silent)
+
+    with (
+        patch("src.pull_importer.time.monotonic", side_effect=[0, 300, 700]),
+        pytest.raises(TimeoutError, match="no progress was reported at all"),
+    ):
+        importer._wait_for_pull(
+            task, MagicMock(), 14400, sleep=lambda _: None, stall=600
+        )
+
+
+@allure.title("Auch ein stetig steigender Pull endet an der absoluten Obergrenze")
+@allure.tag("negativ-test", "pull-importer")
+@allure.feature("pull_importer")
+@allure.severity(allure.severity_level.NORMAL)
+def pull_importer_084() -> None:
+    importer = PullImporter(MagicMock())
+    task = _FakeTask(*[_running(step) for step in range(1, 6)])
+
+    with (
+        patch(
+            "src.pull_importer.time.monotonic", side_effect=[0, 400, 800, 1200, 1600]
+        ),
+        pytest.raises(TimeoutError, match=r"did not finish within 1000 s"),
+    ):
+        importer._wait_for_pull(
+            task, MagicMock(), 1000, sleep=lambda _: None, stall=600
+        )
+
+
+@allure.title("import_ova bricht den Lease bei Stillstand ab und räumt auf")
+@allure.description(
+    "Mit Stillstandszeit -1 gilt der Pull sofort als festgefahren: TimeoutError, Lease abgebrochen, nicht abgeschlossen"
+)
+@allure.tag("negativ-test", "pull-importer")
+@allure.feature("pull_importer")
+@allure.severity(allure.severity_level.CRITICAL)
+def pull_importer_085() -> None:
+    rig = _Rig(task=_FakeTask(_running(5)))
+    with (
+        patch.object(Settings.API, "OVA_DEPLOY_STALL_SECONDS", -1),
+        pytest.raises(TimeoutError, match="no progress"),
+    ):
+        rig.run()
+    rig.lease.HttpNfcLeaseAbort.assert_called_once_with()
+    rig.lease.HttpNfcLeaseComplete.assert_not_called()

@@ -346,8 +346,13 @@ class Settings:
         """Base URL of the HTTP server that serves the template OVA files (with range support). A template is fetched from
         ``<OVA_BASE_URL>/<_source_dir>/<file>`` (both fields come from the ESXi template API). The ESXi host
         downloads the OVA from there itself (pull mode), so the host must be able to reach this server."""
-        OVA_DEPLOY_TIMEOUT_SECONDS: int = 600
-        """How long one OVA pull of an ESXi host may take, from start to the finished import."""
+        OVA_DEPLOY_TIMEOUT_SECONDS: int = 14400
+        """Upper bound for one OVA pull of an ESXi host, from start to the finished import, however steadily it progresses
+        (a backstop, 4 hours). What normally ends a bad pull is OVA_DEPLOY_STALL_SECONDS."""
+        OVA_DEPLOY_STALL_SECONDS: int = 600
+        """A pull is given up when the host reports no progress for this long. A big OVA on a slow disk (a 10 GB Windows image
+        at 17 MiB/s needs about 10 minutes) is not stuck as long as the percentage keeps rising; the old fixed 600 s limit
+        made such imports fail. A host that never reports a progress is judged by this time alone, counted from the start."""
         OVA_DEPLOY_PARALLEL: int = clamp_ova_deploy_parallel(
             os.getenv("OVA_DEPLOY_PARALLEL", str(OVA_DEPLOY_PARALLEL_DEFAULT))
         )

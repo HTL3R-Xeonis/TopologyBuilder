@@ -295,10 +295,11 @@ class PullImporter:
         :param vm_name: name of the new VM.
         :param datastore_name: datastore for the VM's files.
         :param network_names: port group of every adapter, in order.
-        :param timeout: seconds the whole pull may take, defaults to ``Settings.API.OVA_DEPLOY_TIMEOUT_SECONDS``.
+        :param timeout: upper bound in seconds for the whole pull, defaults to ``Settings.API.OVA_DEPLOY_TIMEOUT_SECONDS``. A pull is
+            also given up when it makes no progress for ``Settings.API.OVA_DEPLOY_STALL_SECONDS`` (see _wait_for_pull).
         :return: the new VM.
         :raises RuntimeError: Is thrown when the host cannot pull (older than 6.7, firewall, server unreachable).
-        :raises TimeoutError: Is thrown when the pull does not finish in time.
+        :raises TimeoutError: Is thrown when the pull stalls or does not finish within the upper bound.
         """
         limit = Settings.API.OVA_DEPLOY_TIMEOUT_SECONDS if timeout is None else timeout
         descriptor = _ovf_descriptor(url)
@@ -639,8 +640,17 @@ class PullImporter:
         lease: vim.HttpNfcLease,
         limit: float,
         sleep: Callable[[float], None] = time.sleep,
+        stall: float | None = None,
     ) -> None:
-        started = last_keepalive = time.monotonic()
+        """
+        Waits for the pull task. It is given up when the host reports no progress for ``stall`` seconds (default
+        ``Settings.API.OVA_DEPLOY_STALL_SECONDS``) - that is a stuck pull, however big the OVA - or, as an upper bound whatever
+        the progress, after ``limit`` seconds. A slow but steady pull (a Windows OVA of 10 GB on a slow disk) is not stuck.
+        A host that never reports a progress is judged by the stall time alone, counted from the start.
+        """
+        stall_limit = Settings.API.OVA_DEPLOY_STALL_SECONDS if stall is None else stall
+        started = last_keepalive = last_progress_at = time.monotonic()
+        best_progress: float | None = None
         while True:
             with _PYVMOMI_LOCK:
                 info = task.info
@@ -655,9 +665,22 @@ class PullImporter:
                 if state == vim.TaskInfo.State.success:
                     return
                 now = time.monotonic()
+                if isinstance(progress, int | float) and (
+                    best_progress is None or progress > best_progress
+                ):
+                    best_progress, last_progress_at = progress, now
                 if now - started > limit:
                     raise TimeoutError(
                         f"The OVA pull did not finish within {limit:.0f} s."
+                    )
+                if now - last_progress_at > stall_limit:
+                    seen = (
+                        f"stuck at {best_progress:.0f} %"
+                        if best_progress is not None
+                        else "no progress was reported at all"
+                    )
+                    raise TimeoutError(
+                        f"The OVA pull made no progress for {stall_limit:.0f} s ({seen})."
                     )
                 if now - last_keepalive >= _KEEPALIVE_INTERVAL_SECONDS:
                     last_keepalive = now
