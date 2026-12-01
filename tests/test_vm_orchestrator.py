@@ -2493,3 +2493,38 @@ def vm_orchestrator_071() -> None:
             [{"type": "gns3_node", "name": "LEFTOVER", "reason": "..."}], "lab"
         )
     esxi_connection.delete_port_group.assert_not_called()
+
+
+@allure.title(
+    "remove_esxi_node_port_groups nimmt die Gruppe des zuletzt entfernten Link-Endes mit"
+)
+@allure.description(
+    "Überprüft, dass die Port-Group, auf der die Karte der VM hing (benannt nach dem zuerst entfernten Ende einer "
+    "direkten ESXi-Verbindung), mitgelöscht wird, wenn sie nach dem Löschen unbenutzt ist, aber keine Gruppe "
+    "eines anderen Knotens oder eine noch benutzte"
+)
+@allure.tag("positiv-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_072() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    graph = _graph_with_vm(
+        "eth0"
+    )  # VM1 has its own group VM1_eth0, the adapter was on "VM0_eth0"
+    esxi_connection.find_unused_port_groups.return_value = [
+        {"name": "VM0_eth0", "vlan_id": 5}
+    ]
+
+    orchestrator.remove_esxi_node_port_groups(graph, "VM1", ["VM0_eth0", "VM Network"])
+
+    deleted = sorted(
+        c.args[0] for c in esxi_connection.delete_port_group.call_args_list
+    )
+    assert deleted == [
+        "VM0_eth0",
+        "VM1_eth0",
+    ]  # "VM Network" is not reported unused, so it stays
+
+    esxi_connection.delete_port_group.reset_mock()
+    esxi_connection.find_unused_port_groups.side_effect = RuntimeError("no host")
+    orchestrator.remove_esxi_node_port_groups(graph, "VM1", ["VM0_eth0"])  # only logged

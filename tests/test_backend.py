@@ -1048,8 +1048,11 @@ def backend_032(tmp_path) -> None:
         backend.remove_node(topology_file, "PC4")
 
     assert order == ["vm", "port groups"]
-    graph, name = orchestrator.remove_esxi_node_port_groups.call_args[0]
+    graph, name, _vm_port_groups = orchestrator.remove_esxi_node_port_groups.call_args[
+        0
+    ]
     assert name == "PC4" and "PC4" in graph.nodes
+    orchestrator.esxi_connection.vm_port_group_names.assert_called_once_with(live_vm)
 
     orchestrator.esxi_connection.get_vm.return_value = None
     order.clear()

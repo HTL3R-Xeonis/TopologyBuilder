@@ -680,6 +680,21 @@ class ESXiConnection(GenericConnection):
         self._ensure_port_group(Settings.ESXI.TRUNK_PORT_GROUP, 4095, strict=False)
         self.ensure_bridging_security_policy(Settings.ESXI.TRUNK_PORT_GROUP)
 
+    @staticmethod
+    def vm_port_group_names(vm: vim.VirtualMachine) -> list[str]:
+        """
+        The names of the port groups the VM's Ethernet adapters are connected to, in adapter order.
+        :param vm: the VM to inspect
+        :return: port group names (adapters without a named backing are skipped)
+        """
+        names: list[str] = []
+        for device in vm.config.hardware.device:
+            if isinstance(device, vim.vm.device.VirtualEthernetCard):
+                name = getattr(device.backing, "deviceName", None)
+                if name:
+                    names.append(name)
+        return names
+
     def find_unused_port_groups(
         self, keep_names: set[str] | None = None
     ) -> list[dict[str, str | int]]:

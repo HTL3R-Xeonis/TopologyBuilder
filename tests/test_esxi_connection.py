@@ -2398,3 +2398,31 @@ def esxi_connection_088() -> None:
     Settings.ONLY_ON_GNS3 = True
     assert conn.find_unused_port_groups() == []
     _reset_settings()
+
+
+@allure.title("vm_port_group_names nennt die Port-Groups der Netzwerkkarten einer VM")
+@allure.description(
+    "Überprüft, dass vm_port_group_names die Port-Group-Namen der Ethernet-Karten in Kartenreihenfolge liefert "
+    "und Geräte ohne Ethernet-Typ oder ohne Namen überspringt"
+)
+@allure.tag("positiv-test", "esxi-connection")
+@allure.feature("esxi_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def esxi_connection_089() -> None:
+    from pyVmomi import vim
+
+    def card(name):
+        device = MagicMock(spec=vim.vm.device.VirtualVmxnet3)
+        device.backing = MagicMock()
+        device.backing.deviceName = name
+        return device
+
+    vm = MagicMock()
+    vm.config.hardware.device = [
+        card("zz-a_eth0"),
+        MagicMock(),
+        card(None),
+        card("PG_X"),
+    ]
+
+    assert ESXiConnection.vm_port_group_names(vm) == ["zz-a_eth0", "PG_X"]

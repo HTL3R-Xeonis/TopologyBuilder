@@ -11,7 +11,7 @@ __status__ = "In development"
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -444,15 +444,21 @@ class VMOrchestrator:
         except Exception as exc:  # noqa: BLE001  # housekeeping: the adapter is already gone
             logger.warning(f"Could not delete the port group {port_group_name}: {exc}")
 
-    def remove_esxi_node_port_groups(self, graph: Graph, node_name: str) -> None:
+    def remove_esxi_node_port_groups(
+        self, graph: Graph, node_name: str, vm_port_groups: Iterable[str] = ()
+    ) -> None:
         """
         Deletes the port groups of an ESXi VM that has just been deleted (``TopologyBackend.remove_node``): the VM is
         gone, so its own ``<node>_<interface>`` groups, including those of interfaces without a link, would otherwise
         stay on the host for good. A port group that another node of the graph shares (a direct ESXi-to-ESXi link
         has one group for both ends) is kept, because the other end's adapter still sits on it. A group that cannot be
         deleted is only logged: it is housekeeping and the VM is already gone, so the call can be repeated.
+        The end of a direct link that is removed LAST has no group of its own name any more: its adapter sat on the
+        group named after the end removed first. ``vm_port_groups`` (the groups the VM's adapters were on before it was
+        deleted) lets those go too, but only when nothing uses them any more and they are not a group of another node.
         :param graph: the graph that still contains the node (its interfaces name the port groups)
         :param node_name: name of the deleted ESXi VM
+        :param vm_port_groups: names of the port groups the VM's adapters were connected to before its deletion
         :return:
         """
         node = graph.nodes.get(node_name)
@@ -470,11 +476,24 @@ class VMOrchestrator:
             for interface in node.interfaces.values()
             if interface.vlan is not None
         }
+        deleted: set[str] = set()
         for name in sorted(names - shared):
             try:
                 self.esxi_connection.delete_port_group(name)
+                deleted.add(name)
             except Exception as exc:  # noqa: BLE001  # housekeeping: the VM is already gone
                 logger.warning(f"Could not delete the port group {name}: {exc}")
+        wanted = set(vm_port_groups) - deleted
+        if not wanted:
+            return
+        try:
+            for group in self.esxi_connection.find_unused_port_groups(shared):
+                if group["name"] in wanted:
+                    self.esxi_connection.delete_port_group(str(group["name"]))
+        except Exception as exc:  # noqa: BLE001  # housekeeping, see above
+            logger.warning(
+                f"Could not clean up the port groups of the deleted VM {node_name}: {exc}"
+            )
 
     def destroy_graph(self, graph: Graph, project_name: str) -> None:
         """
