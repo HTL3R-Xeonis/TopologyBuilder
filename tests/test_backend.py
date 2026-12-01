@@ -1082,3 +1082,42 @@ def backend_031(tmp_path) -> None:
         "eth4"
     ]
     assert _saved(topology_file)["extra_interfaces"] == {"VM3": ["eth4"]}
+
+
+@allure.title(
+    "remove_node und remove_link schreiben den Boot-Dienst der GNS3-VM für die verbleibende Topologie neu"
+)
+@allure.description(
+    "Überprüft, dass nach remove_node() und nach remove_link() der Boot-Dienst der GNS3-VM mit dem Graphen der "
+    "geänderten Datei neu geschrieben wird (ohne den entfernten Knoten bzw. die entfernte Kante), und dass ein "
+    "Fehler dabei die Entfernung nicht rückgängig macht"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_033(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _copy_topology(tmp_path)
+    backend, orchestrator = _make_backend()
+    orchestrator.install_persistent_vlan_config.return_value = []
+
+    with patch("src.backend.GNS3Connection"):
+        backend.remove_node(topology_file, "PC4")
+    graph = orchestrator.install_persistent_vlan_config.call_args[0][0]
+    assert "PC4" not in graph.nodes and "PC1" in graph.nodes
+    assert orchestrator.install_persistent_vlan_config.call_args[0][1:] == (
+        "gns3user",
+        "gns3pw",
+    )
+
+    orchestrator.install_persistent_vlan_config.reset_mock()
+    with patch("src.backend.GNS3Connection"):
+        backend.remove_link(topology_file, "PC1", "SW-C1")
+    graph = orchestrator.install_persistent_vlan_config.call_args[0][0]
+    assert graph.nodes["PC1"].get_interface(graph.nodes["SW-C1"]) is None
+
+    orchestrator.install_persistent_vlan_config.reset_mock()
+    orchestrator.install_persistent_vlan_config.side_effect = RuntimeError("ssh down")
+    with patch("src.backend.GNS3Connection"):
+        backend.remove_node(topology_file, "PC5")
+    assert "PC5" not in backend._load(topology_file)[1].nodes

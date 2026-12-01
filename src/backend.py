@@ -368,7 +368,8 @@ class TopologyBackend:
         from the topology YAML. Live deletion happens first, so a
         failure there leaves the YAML still accurately describing what's
         actually deployed rather than claiming something's gone that
-        isn't.
+        isn't. Afterwards the GNS3 VM's boot-time VLAN service is written
+        again for the remaining topology (see _refresh_persistent_vlan_config).
         :param topology_file: path to the topology YAML file
         :param name: name of the node to remove
         :return:
@@ -413,6 +414,7 @@ class TopologyBackend:
 
         validator.remove_node(name)
         validator.save()
+        self._refresh_persistent_vlan_config(topology_file)
 
     def verify(
         self,
@@ -456,6 +458,21 @@ class TopologyBackend:
             )
         )
         return actions, results
+
+    def _refresh_persistent_vlan_config(self, topology_file: str) -> None:
+        """
+        Writes the GNS3 VM's boot-time VLAN service again for the topology as it is NOW, after a node or link was removed:
+        only a deploy wrote it before, so it kept the VLAN of what had just gone and the health check reported it as
+        outdated. Touches no running link; best effort, a failure is only logged (the removal itself already happened).
+        """
+        try:
+            _, graph = self._load(topology_file)
+        except Exception as exc:  # noqa: BLE001 - best effort: the removal is done, a broken file is reported elsewhere
+            logger.warning(
+                f"Could not refresh the GNS3 VM's boot-time VLAN service: {exc}"
+            )
+            return
+        self._install_persistent_vlan_config(graph)
 
     def _install_persistent_vlan_config(self, graph) -> list[str]:
         try:
@@ -528,7 +545,8 @@ class TopologyBackend:
         Two nodes can be linked more than once over different interfaces:
         ``if1``/``if2`` (the interface on node1/node2) pick which one. Without
         them every edge between the two nodes leaves the YAML and the first
-        live link is deleted, as before.
+        live link is deleted, as before. Afterwards the GNS3 VM's boot-time
+        VLAN service is written again for the remaining topology.
         :param topology_file: path to the topology YAML file
         :param node1: name of one endpoint node
         :param node2: name of the other endpoint node
@@ -574,6 +592,7 @@ class TopologyBackend:
 
         validator.remove_edge(node1, node2, if1, if2)
         validator.save()
+        self._refresh_persistent_vlan_config(topology_file)
 
     @staticmethod
     def _pick_live_link(
