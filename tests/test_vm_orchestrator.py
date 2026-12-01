@@ -2450,3 +2450,46 @@ def vm_orchestrator_070() -> None:
 
     esxi_connection.delete_port_group.assert_called_once_with("zz-a_eth1")
     assert esxi_connection.find_unused_port_groups.call_args.args[0] == {"VM1_eth0"}
+
+
+@allure.title(
+    "delete_orphans nimmt die Port-Groups einer gelöschten ESXi-VM mit, aber keine fremden unbenutzten"
+)
+@allure.description(
+    "Überprüft, dass nach dem Löschen eines esxi_vm-Orphans die Port-Groups, die dadurch unbenutzt wurden, "
+    "gelöscht werden, eine schon vorher unbenutzte Port-Group, nach der niemand gefragt hat, aber stehen bleibt; "
+    "ohne VM-Orphan wird dagegen nichts zusätzlich gelöscht"
+)
+@allure.tag("positiv-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.CRITICAL)
+def vm_orchestrator_071() -> None:
+    orchestrator, esxi_connection = _make_orchestrator()
+    old_vm = MagicMock()
+    old_vm.name = "DHCP1 (1)"
+    esxi_connection.get_all_vms.return_value = [old_vm]
+    unrelated = {"name": "unrelated_eth0", "vlan_id": 9}
+    freed = {"name": "DHCP1_eth0", "vlan_id": 6}
+    # before the deletion only the unrelated group is unused, afterwards the VM's group is too
+    esxi_connection.find_unused_port_groups.side_effect = [
+        [unrelated],
+        [unrelated, freed],
+    ]
+
+    orchestrator.delete_orphans(
+        [{"type": "esxi_vm", "name": "DHCP1 (1)", "reason": "..."}], "lab"
+    )
+
+    esxi_connection.delete_vm.assert_called_once_with(old_vm)
+    esxi_connection.delete_port_group.assert_called_once_with("DHCP1_eth0")
+
+    esxi_connection.delete_vm.reset_mock()
+    esxi_connection.delete_port_group.reset_mock()
+    esxi_connection.find_unused_port_groups.side_effect = None
+    esxi_connection.find_unused_port_groups.return_value = [unrelated]
+    with patch("src.vm_orchestrator.vm_orchestrator.GNS3Connection") as gns3_cls:
+        gns3_cls.list_all_projects.return_value = []
+        orchestrator.delete_orphans(
+            [{"type": "gns3_node", "name": "LEFTOVER", "reason": "..."}], "lab"
+        )
+    esxi_connection.delete_port_group.assert_not_called()

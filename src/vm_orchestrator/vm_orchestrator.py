@@ -1065,7 +1065,9 @@ class VMOrchestrator:
         list is often reviewed by a human (or held by a CLI's --fix flag
         for a moment) before anything is actually deleted, and live state
         can move in between. A reported port group is checked again the same way: it is only deleted if
-        it is still unused (and, when ``graph`` is given, still not part of it).
+        it is still unused (and, when ``graph`` is given, still not part of it). The port groups a
+        deleted ESXi VM leaves unused go with it (only those that were in use before, never an unrelated unused
+        group).
         :param orphans: exactly what find_orphans returned (or a subset of it)
         :param project_name: name of the GNS3 project the gns3_node orphans belong to
         :param graph: the topology, to keep a port group that has become part of it since the scan
@@ -1095,8 +1097,15 @@ class VMOrchestrator:
                             gns3_node["node_id"],
                         )
 
+        keep = {vlan.name for vlan in graph.vlans()} if graph is not None else set()
         esxi_orphan_names = {o["name"] for o in orphans if o["type"] == "esxi_vm"}
+        unused_before: set[str] = set()
         if esxi_orphan_names:
+            # remembered so that only the port groups these VM deletions leave unused go with them
+            unused_before = {
+                str(group["name"])
+                for group in self.esxi_connection.find_unused_port_groups(keep)
+            }
             for vm in self.esxi_connection.get_all_vms():
                 if vm.name in esxi_orphan_names:
                     self.esxi_connection.delete_vm(vm)
@@ -1104,11 +1113,15 @@ class VMOrchestrator:
         port_group_names = {
             o["name"] for o in orphans if o["type"] == "esxi_port_group"
         }
-        if port_group_names:
-            keep = {vlan.name for vlan in graph.vlans()} if graph is not None else set()
+        if port_group_names or esxi_orphan_names:
             for group in self.esxi_connection.find_unused_port_groups(keep):
-                if group["name"] in port_group_names:
-                    self.esxi_connection.delete_port_group(str(group["name"]))
+                name = str(group["name"])
+                # a reported port group, or one that only became unused because its VM was just deleted - never an
+                # unused group nobody asked about
+                if name in port_group_names or (
+                    esxi_orphan_names and name not in unused_before
+                ):
+                    self.esxi_connection.delete_port_group(name)
 
     def repair_graph(self, graph: Graph, project_name: str) -> list[str]:
         """
