@@ -2056,16 +2056,26 @@ def esxi_connection_077() -> None:
     host_system.configManager.networkSystem.UpdatePortGroup.assert_not_called()
 
 
+def _row(name, annotation="topologybuilder-image:Rocky 9.2", power="poweredOn"):
+    from src.connections.esxi_connection import VmRow
+
+    return VmRow(
+        vm=MagicMock(name=f"vm-{name}"),
+        name=name,
+        power_state=power,
+        annotation=annotation,
+    )
+
+
 @allure.title("get_vm bevorzugt den exakten Namen vor nummerierten VMs")
 @allure.feature("esxi_connection")
 def esxi_connection_078() -> None:
     conn = _make_esxi_connection()
-    exact = MagicMock()
-    conn._get_object_by_name = MagicMock(return_value=exact)
-    conn.find_vms_matching = MagicMock()
+    exact = _row("PC4", annotation=None)
+    conn.vm_table = MagicMock(return_value=[_row("PC4 (1)"), exact])
 
-    assert conn.get_vm("PC4") is exact
-    conn.find_vms_matching.assert_not_called()
+    assert conn.get_vm("PC4") is exact.vm
+    conn.vm_table.assert_called_once()
 
 
 @allure.title("get_vm findet eindeutig nummerierte, verwaltete VMs")
@@ -2073,19 +2083,10 @@ def esxi_connection_078() -> None:
 @pytest.mark.parametrize("alias", ["PC4 (10)", "PC4_1", "PC4 2"])
 def esxi_connection_079(alias: str) -> None:
     conn = _make_esxi_connection()
-    conn.content = MagicMock()
-    managed = MagicMock()
-    managed.name = alias
-    managed.config.annotation = "topologybuilder-image:Rocky 9.2"
-    unrelated = MagicMock()
-    unrelated.name = "PC40"
-    unrelated.config.annotation = "topologybuilder-image:Rocky 9.2"
-    conn._get_object_by_name = MagicMock(return_value=None)
-    view = conn.view_manager.CreateContainerView.return_value
-    view.view = [managed, unrelated]
+    managed = _row(alias)
+    conn.vm_table = MagicMock(return_value=[managed, _row("PC40")])
 
-    assert conn.get_vm("PC4") is managed
-    view.Destroy.assert_called_once()
+    assert conn.get_vm("PC4") is managed.vm
 
 
 @allure.title("get_vm übernimmt keine fremden oder unlesbaren nummerierten VMs")
@@ -2093,12 +2094,7 @@ def esxi_connection_079(alias: str) -> None:
 @pytest.mark.parametrize("annotation", [None, "", "someone else's VM"])
 def esxi_connection_080(annotation: str | None) -> None:
     conn = _make_esxi_connection()
-    conn._get_object_by_name = MagicMock(return_value=None)
-    foreign = MagicMock()
-    foreign.config.annotation = annotation
-    orphan = MagicMock()
-    orphan.config = None
-    conn.find_vms_matching = MagicMock(return_value=[foreign, orphan])
+    conn.vm_table = MagicMock(return_value=[_row("PC4 (1)", annotation=annotation)])
 
     assert conn.get_vm("PC4") is None
 
@@ -2107,17 +2103,142 @@ def esxi_connection_080(annotation: str | None) -> None:
 @allure.feature("esxi_connection")
 def esxi_connection_081() -> None:
     conn = _make_esxi_connection()
-    conn._get_object_by_name = MagicMock(return_value=None)
-    matches = []
-    for name in ["PC4 (1)", "PC4 (10)"]:
-        vm = MagicMock()
-        vm.name = name
-        vm.config.annotation = "topologybuilder-image:Rocky 9.2"
-        matches.append(vm)
-    conn.find_vms_matching = MagicMock(return_value=matches)
+    conn.vm_table = MagicMock(return_value=[_row("PC4 (1)"), _row("PC4 (10)")])
 
     with pytest.raises(RuntimeError, match="Multiple managed ESXi VMs match 'PC4'"):
         conn.get_vm("PC4")
+
+
+def _property_result(rows, token=None):
+    """A RetrievePropertiesEx answer as pyVmomi returns it: objects with a propSet of name/val pairs."""
+    objects = []
+    for vm, props in rows:
+        content = MagicMock()
+        content.obj = vm
+        content.propSet = [MagicMock(val=val) for val in props.values()]
+        for prop, name in zip(content.propSet, props, strict=True):
+            prop.name = name
+        objects.append(content)
+    result = MagicMock()
+    result.objects = objects
+    result.token = token
+    return result
+
+
+@allure.title(
+    "vm_table liest Name, Power-State und Annotation aller VMs in einer Abfrage, auch über Folgeseiten"
+)
+@allure.description(
+    "F56: get_vm las vm.name je VM einzeln (ein Round-Trip pro VM, zweimal je Suche). vm_table holt alles mit einem "
+    "RetrievePropertiesEx (plus Folgeseiten über das Token) und zerstört die ContainerView danach."
+)
+@allure.feature("esxi_connection")
+def esxi_connection_090() -> None:
+    conn = _make_esxi_connection()
+    conn.content = MagicMock()
+    vm_a, vm_b, vm_c = MagicMock(), MagicMock(), MagicMock()
+    collector = conn.content.propertyCollector
+    collector.RetrievePropertiesEx.return_value = _property_result(
+        [
+            (
+                vm_a,
+                {
+                    "name": "PC4 (10)",
+                    "runtime.powerState": "poweredOn",
+                    "config.annotation": "topologybuilder-image:x",
+                },
+            ),
+            (vm_b, {"name": "gns3vm", "runtime.powerState": "poweredOff"}),
+        ],
+        token="next",
+    )
+    collector.ContinueRetrievePropertiesEx.return_value = _property_result(
+        [
+            (
+                vm_c,
+                {
+                    "name": "VM1 (1)",
+                    "runtime.powerState": "suspended",
+                    "config.annotation": "",
+                },
+            )
+        ]
+    )
+    view = conn.view_manager.CreateContainerView.return_value
+
+    with patch("src.connections.esxi_connection._vm_table_filter_spec") as spec:
+        rows = conn.vm_table()
+    spec.assert_called_once_with(view)
+
+    assert [(r.vm, r.name, r.power_state, r.annotation) for r in rows] == [
+        (vm_a, "PC4 (10)", "poweredOn", "topologybuilder-image:x"),
+        (vm_b, "gns3vm", "poweredOff", None),
+        (vm_c, "VM1 (1)", "suspended", ""),
+    ]
+    collector.RetrievePropertiesEx.assert_called_once()
+    collector.ContinueRetrievePropertiesEx.assert_called_once_with("next")
+    view.Destroy.assert_called_once()
+
+
+@allure.title("get_vms löst mehrere Namen aus einer einzigen vm_table-Abfrage auf")
+@allure.feature("esxi_connection")
+def esxi_connection_091() -> None:
+    conn = _make_esxi_connection()
+    pc4, pc5, other = (
+        _row("PC4 (10)"),
+        _row("PC5", annotation=None, power="poweredOff"),
+        _row("gns3vm", None),
+    )
+    conn.vm_table = MagicMock(return_value=[pc4, pc5, other])
+
+    found = conn.get_vms(["PC4", "PC5", "PC9"])
+
+    assert found == {"PC4": pc4, "PC5": pc5, "PC9": None}
+    assert found["PC5"].power_state == "poweredOff"
+    conn.vm_table.assert_called_once()
+
+
+@allure.title("vm_table verbindet sich bei einer veralteten Sitzung einmal neu")
+@allure.feature("esxi_connection")
+def esxi_connection_092() -> None:
+    from pyVmomi import vmodl
+
+    conn = _make_esxi_connection()
+    conn.content = MagicMock()
+    conn.content.propertyCollector.RetrievePropertiesEx.return_value = _property_result(
+        []
+    )
+    conn.view_manager.CreateContainerView.side_effect = [
+        vmodl.RuntimeFault(),
+        MagicMock(),
+    ]
+    conn._reconnect = MagicMock()
+
+    with patch("src.connections.esxi_connection._vm_table_filter_spec"):
+        assert conn.vm_table() == []
+    conn._reconnect.assert_called_once()
+
+
+@allure.title(
+    "vm_table baut eine echte PropertyCollector-Abfrage über die ContainerView"
+)
+@allure.feature("esxi_connection")
+def esxi_connection_093() -> None:
+    from pyVmomi import vim
+
+    from src.connections.esxi_connection import _vm_table_filter_spec
+
+    view = vim.view.ContainerView("session[test]view-1")
+    spec = _vm_table_filter_spec(view)
+
+    assert spec.objectSet[0].obj is view
+    assert spec.objectSet[0].selectSet[0].path == "view"
+    assert spec.propSet[0].type is vim.VirtualMachine
+    assert list(spec.propSet[0].pathSet) == [
+        "name",
+        "runtime.powerState",
+        "config.annotation",
+    ]
 
 
 def _nic(name: str, port_group: str):

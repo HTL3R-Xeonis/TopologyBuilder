@@ -87,6 +87,12 @@ VM actions prefer the exact topology name. If ESXi has assigned a numeric
 suffix such as `PC4 (10)` or `PC4_1`, they also recognize a unique matching
 VM tagged `topologybuilder-image:...`. Untagged aliases are ignored, and
 multiple managed aliases produce an error instead of selecting a VM.
+`ESXiConnection.get_vm` reads name, power state and annotation of every VM
+in one PropertyCollector call (`vm_table`) and applies that rule to it;
+`get_vms(names)` resolves several names from the same single read, power
+state included. Reading `vm.name` per VM had cost one round trip per VM,
+twice per lookup: 108 ms per `get_vm` with six VMs on .204, now 44 ms, and
+Igdrasyl's node status list went from 536 ms to 58 ms (measured 2026-12-02).
 After an OVA import, tagging and power-on use the VM reference returned by
 the importer, so a changed inventory name cannot break that step.
 

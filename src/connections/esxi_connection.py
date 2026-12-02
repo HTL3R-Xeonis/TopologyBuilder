@@ -6,7 +6,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 import pyVmomi
 from loguru import logger
@@ -74,6 +74,53 @@ _TRANSIENT_ESXI_ERRORS: tuple[type[BaseException], ...] = (
 _GNS3_VM_NAME_FRAGMENT = "gns"
 _GNS3_VM_GUEST_ID = "ubuntu64Guest"
 _BACKUP_VM_NAME_PATTERN = re.compile(r"-backup-\d{14}")
+
+
+# The annotation TopologyBuilder writes into every VM it imports - what makes a numbered alias "managed" (see get_vm).
+_MANAGED_VM_ANNOTATION_PREFIX = "topologybuilder-image:"
+
+
+def _vm_alias_pattern(name: str) -> re.Pattern[str]:
+    """``name`` itself or an auto-renamed duplicate of it (ESXi appends '_1', ' 2' or ' (1)' on a name collision)."""
+    return re.compile(rf"^{re.escape(name)}([ _]\(?\d+\)?)?$")
+
+
+def _vm_table_filter_spec(
+    view: vim.view.ContainerView,
+) -> vmodl.query.PropertyCollector.FilterSpec:
+    """What vm_table asks the PropertyCollector for: name, power state and annotation of every VM in ``view``."""
+    query = vmodl.query.PropertyCollector
+    return query.FilterSpec(
+        objectSet=[
+            query.ObjectSpec(
+                obj=view,
+                skip=True,
+                selectSet=[
+                    query.TraversalSpec(
+                        name="view",
+                        path="view",
+                        skip=False,
+                        type=vim.view.ContainerView,
+                    )
+                ],
+            )
+        ],
+        propSet=[
+            query.PropertySpec(
+                type=vim.VirtualMachine,
+                pathSet=["name", "runtime.powerState", "config.annotation"],
+            )
+        ],
+    )
+
+
+class VmRow(NamedTuple):
+    """One VM as vm_table reads it: the managed object plus the properties fetched with it."""
+
+    vm: vim.VirtualMachine
+    name: str | None
+    power_state: str | None
+    annotation: str | None
 
 
 class ESXiConnection(GenericConnection):
@@ -275,29 +322,98 @@ class ESXiConnection(GenericConnection):
             raise ValueError(msg)
         return network
 
-    def get_vm(self, vm_name: str) -> vim.ManagedEntity | None:
+    def vm_table(self) -> list[VmRow]:
         """
-        Searches for an exact name, then a unique managed, numbered alias.
-        :param vm_name: Name of VM to look for.
-        :return: Returns Virtual Machine if found, else None.
+        Name, power state and annotation of every VM on the host, read in ONE PropertyCollector round trip (plus the
+        container view's create/destroy). Reading ``vm.name`` per VM over a container view costs one round trip per VM
+        - get_vm did that twice (exact name, then aliases): ~108 ms per lookup with six VMs on .204, and Igdrasyl's
+        /nodes did it once per ESXi node (~0.5 s; finding F56, measured 2026-12-02). This read took ~45 ms there.
+        A VM whose config cannot be read (orphaned, inaccessible) comes back with ``annotation`` None.
+        :raises RuntimeError: Is thrown when no ContainerView can be created (even after a reconnect attempt).
         """
-        vm = self._get_object_by_name(vim.VirtualMachine, vm_name)
-        if vm is not None:
-            return vm
-        matches = [
-            candidate
-            for candidate in self.find_vms_matching(vm_name)
-            if (getattr(candidate.config, "annotation", None) or "").startswith(
-                "topologybuilder-image:"
+
+        try:
+            return self._call_with_reconnect(self._read_vm_table)
+        except vmodl.RuntimeFault as fault:
+            logger.error(msg := "Failed to read the VM list.")
+            raise RuntimeError(msg) from fault
+
+    def _read_vm_table(self) -> list[VmRow]:
+        """One vm_table read (no retry - vm_table wraps it in _call_with_reconnect)."""
+        view = self.view_manager.CreateContainerView(
+            self.content.rootFolder, [vim.VirtualMachine], True
+        )
+        try:
+            collector = self.content.propertyCollector
+            rows: list[VmRow] = []
+            result = collector.RetrievePropertiesEx(
+                [_vm_table_filter_spec(view)],
+                vmodl.query.PropertyCollector.RetrieveOptions(),
             )
+            while result is not None:
+                for content in result.objects or []:
+                    props = {prop.name: prop.val for prop in content.propSet or []}
+                    power = props.get("runtime.powerState")
+                    rows.append(
+                        VmRow(
+                            vm=content.obj,
+                            name=props.get("name"),
+                            power_state=str(power) if power is not None else None,
+                            annotation=props.get("config.annotation"),
+                        )
+                    )
+                token = getattr(result, "token", None)
+                result = (
+                    collector.ContinueRetrievePropertiesEx(token) if token else None
+                )
+            return rows
+        finally:
+            view.Destroy()
+
+    @staticmethod
+    def resolve_vm_row(vm_name: str, table: list[VmRow]) -> VmRow | None:
+        """
+        The rule of get_vm, on an already read vm_table: the VM with exactly this name; otherwise the one managed,
+        numbered alias ESXi made of it on an import collision ('PC4 (1)', 'PC4_1', 'PC4 2'), managed meaning its
+        annotation starts with 'topologybuilder-image:'. A foreign or unreadable alias is never taken.
+        :raises RuntimeError: Is thrown when more than one managed alias matches (no safe choice).
+        """
+        for row in table:
+            if row.name == vm_name:
+                return row
+        pattern = _vm_alias_pattern(vm_name)
+        matches = [
+            row
+            for row in table
+            if row.name is not None
+            and pattern.match(row.name)
+            and (row.annotation or "").startswith(_MANAGED_VM_ANNOTATION_PREFIX)
         ]
         if len(matches) > 1:
-            names = sorted(candidate.name for candidate in matches)
+            names = sorted(row.name for row in matches)
             raise RuntimeError(
                 f"Multiple managed ESXi VMs match {vm_name!r}: {names}. "
                 "Cannot safely choose a VM; resolve the duplicate names first."
             )
         return matches[0] if matches else None
+
+    def get_vm(self, vm_name: str) -> vim.ManagedEntity | None:
+        """
+        Searches for an exact name, then a unique managed, numbered alias (see resolve_vm_row).
+        :param vm_name: Name of VM to look for.
+        :return: Returns Virtual Machine if found, else None.
+        """
+        row = self.resolve_vm_row(vm_name, self.vm_table())
+        return row.vm if row is not None else None
+
+    def get_vms(self, vm_names: list[str]) -> dict[str, VmRow | None]:
+        """
+        get_vm for several names from ONE vm_table read - with each VM's power state already in the answer, so a
+        status list needs no further round trip per VM.
+        :raises RuntimeError: as resolve_vm_row, for the first ambiguous name.
+        """
+        table = self.vm_table()
+        return {name: self.resolve_vm_row(name, table) for name in vm_names}
 
     def get_all_vms(self) -> list[vim.VirtualMachine]:
         """
@@ -378,7 +494,7 @@ class ESXiConnection(GenericConnection):
         :param name: the node name to match against
         :return: list of matching VMs
         """
-        pattern = re.compile(rf"^{re.escape(name)}([ _]\(?\d+\)?)?$")
+        pattern = _vm_alias_pattern(name)
         view = self._call_with_reconnect(
             lambda: self.view_manager.CreateContainerView(
                 self.content.rootFolder, [vim.VirtualMachine], True
