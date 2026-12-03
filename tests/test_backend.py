@@ -1121,3 +1121,38 @@ def backend_033(tmp_path) -> None:
     with patch("src.backend.GNS3Connection"):
         backend.remove_node(topology_file, "PC5")
     assert "PC5" not in backend._load(topology_file)[1].nodes
+
+
+@allure.title("delete_orphans schreibt den Boot-Dienst der GNS3-VM neu")
+@allure.description(
+    "Live auf .204 gefunden (03.12.2026): nach delete_orphans meldete der Health-Check den Boot-Dienst als veraltet, "
+    "weil er noch das VLAN der gelöschten VM enthielt. Überprüft, dass delete_orphans ihn danach mit dem Graphen der "
+    "Datei neu schreibt, dass ein Fehler dabei das Löschen nicht rückgängig macht und dass eine leere Liste nichts tut"
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_034(tmp_path) -> None:
+    _reset_settings()
+    topology_file = _copy_topology(tmp_path)
+    backend, orchestrator = _make_backend()
+    orchestrator.install_persistent_vlan_config.return_value = []
+    orphans = [{"type": "esxi_vm", "name": "zz-orphtest", "reason": "test"}]
+
+    backend.delete_orphans(topology_file, orphans)
+    orchestrator.delete_orphans.assert_called_once()
+    graph = orchestrator.install_persistent_vlan_config.call_args[0][0]
+    assert "PC1" in graph.nodes and "zz-orphtest" not in graph.nodes
+    assert orchestrator.install_persistent_vlan_config.call_args[0][1:] == (
+        "gns3user",
+        "gns3pw",
+    )
+
+    orchestrator.install_persistent_vlan_config.reset_mock()
+    orchestrator.install_persistent_vlan_config.side_effect = RuntimeError("ssh down")
+    backend.delete_orphans(topology_file, orphans)  # a failed rewrite is only logged
+    assert orchestrator.delete_orphans.call_count == 2
+
+    orchestrator.install_persistent_vlan_config.reset_mock()
+    backend.delete_orphans(topology_file, [])
+    orchestrator.install_persistent_vlan_config.assert_not_called()

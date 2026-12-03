@@ -522,13 +522,21 @@ class TopologyBackend:
         """
         Permanently deletes the given orphans (as returned by
         find_orphans) - see VMOrchestrator.delete_orphans, which
-        re-resolves live state itself.
+        re-resolves live state itself. Afterwards the GNS3 VM's boot-time VLAN service is written again for the
+        topology (best effort, as after remove_node).
         :param topology_file: path to the topology YAML file (only used to resolve the GNS3 project name)
         :param orphans: orphans to delete
         """
         _, graph = self._load(topology_file)
         project_name = self._set_project_name(topology_file)
         self._orchestrator.delete_orphans(orphans, project_name, graph)
+        # the boot-time service still names the VLANs of what was just deleted (live test on .204, 2026-12-03: the
+        # health check reported it as outdated afterwards) - written again for the topology as it is
+        if any(
+            o.get("type") in ("esxi_vm", "gns3_node", "esxi_port_group")
+            for o in orphans
+        ):
+            self._install_persistent_vlan_config(graph)
 
     def remove_link(
         self,
