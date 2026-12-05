@@ -1156,3 +1156,103 @@ def backend_034(tmp_path) -> None:
     orchestrator.install_persistent_vlan_config.reset_mock()
     backend.delete_orphans(topology_file, [])
     orchestrator.install_persistent_vlan_config.assert_not_called()
+
+
+def _live_node(name: str, node_type: str, port_names: list[str]) -> dict:
+    return {
+        "node_id": f"id-{name}",
+        "name": name,
+        "node_type": node_type,
+        "ports": [
+            {"adapter_number": 0, "port_number": number, "name": port}
+            for number, port in enumerate(port_names)
+        ],
+    }
+
+
+def _live_link(node_a: dict, port_a: int, node_b: dict, port_b: int) -> dict:
+    return {
+        "link_id": f"{node_a['name']}-{node_b['name']}-{port_a}-{port_b}",
+        "nodes": [
+            {"node_id": node_a["node_id"], "adapter_number": 0, "port_number": port_a},
+            {"node_id": node_b["node_id"], "adapter_number": 0, "port_number": port_b},
+        ],
+    }
+
+
+@allure.title(
+    "remove_link findet den Live-Link auch bei anderer Schreibweise des Portnamens"
+)
+@allure.description(
+    "Live auf .204 gefunden (05.12.2026): die Topologie nennt gi1/0, GNS3 den Port Gi1/0 (und Ethernet0 am VPCS statt "
+    "gi0/0). _pick_live_link verglich exakt, fand den Link deshalb nicht, und er blieb in GNS3 stehen, während die Kante "
+    "aus der YAML-Datei verschwand. Jetzt gelten dieselben Regeln wie beim Anlegen des Links: gleicher Name ohne "
+    "Groß-/Kleinschreibung, sonst der einzige Port, sonst der Port mit derselben Endnummer."
+)
+@allure.tag("positiv-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+@pytest.mark.parametrize(
+    ("switch_ports", "interface"),
+    [
+        (["Gi0/0", "Gi1/0", "Gi1/1"], "gi1/0"),  # case only
+        (["Gi0/0", "Gi1/0", "Gi1/1"], "GI1/0"),
+        (["Ethernet0"], "gi0/0"),  # the only port of the node
+        (["eth0", "eth1", "eth2"], "ens2"),  # unique trailing number
+    ],
+)
+def backend_035(switch_ports: list[str], interface: str) -> None:
+    from src.backend import TopologyBackend
+
+    switch = _live_node("SW", "qemu", switch_ports)
+    cloud = _live_node("VM", "cloud", [])
+    target = next(
+        i
+        for i, port in enumerate(switch_ports)
+        if TopologyBackend._port_name_matches(switch, port, interface)
+    )
+    link = _live_link(cloud, 0, switch, target)
+
+    assert (
+        TopologyBackend._pick_live_link([link], cloud, switch, "eth0", interface)
+        is link
+    )
+
+
+@allure.title(
+    "remove_link löscht keinen Link, dessen Portname wirklich ein anderer ist"
+)
+@allure.description(
+    "Die erweiterte Namensregel darf keinen falschen Link treffen: ein anderer Port derselben Gegenstelle bleibt "
+    "unberührt, und bei mehreren parallelen Links entscheidet weiter die Schnittstelle"
+)
+@allure.tag("negativ-test", "backend")
+@allure.feature("backend")
+@allure.severity(allure.severity_level.CRITICAL)
+def backend_036() -> None:
+    from src.backend import TopologyBackend
+
+    switch = _live_node("SW", "qemu", ["Gi0/0", "Gi0/1", "Gi1/0", "Gi1/1"])
+    cloud = _live_node("VM", "cloud", [])
+    on_gi11 = _live_link(cloud, 0, switch, 3)
+
+    # the link sits on Gi1/1: a request for gi1/0 must not pick it (same trailing number 0 is not unique: Gi0/0, Gi1/0)
+    assert (
+        TopologyBackend._pick_live_link([on_gi11], cloud, switch, "eth0", "gi1/0")
+        is None
+    )
+
+    # two parallel links: the interface singles out one
+    on_gi10 = _live_link(cloud, 1, switch, 2)
+    assert (
+        TopologyBackend._pick_live_link(
+            [on_gi11, on_gi10], cloud, switch, "eth0", "gi1/0"
+        )
+        is on_gi10
+    )
+    assert (
+        TopologyBackend._pick_live_link(
+            [on_gi11, on_gi10], cloud, switch, "eth0", "GI1/1"
+        )
+        is on_gi11
+    )

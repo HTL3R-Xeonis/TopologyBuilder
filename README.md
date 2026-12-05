@@ -139,8 +139,15 @@ port group. A new link on an ESXi VM that already has a Cloud node in GNS3
 adds a port for it to that node (existing ports and their links stay); if
 GNS3 refuses the update, the deploy stops with an actionable message.
 GNS3 2.2.61 rejects port changes while a Cloud has existing links, including
-when the Cloud is stopped. Detach its links before editing ports, or use a
-full deploy to rebuild the Cloud and its links.
+when the Cloud is stopped. For a NEW port (a new interface, or a second link
+of a VM that already has one) the incremental deploy therefore deletes that
+Cloud's links, sets the ports and creates the links again in the same deploy
+(they are gone for a moment); if GNS3 still refuses, the deploy says so and
+the next deploy creates the links again. A port whose interface has left the
+graph (`remove_interface`, `remove_link`) and that has no link is removed from
+the Cloud node (before 2026-12-05 it stayed, and a later interface that took
+over its VLAN id left two ports on one host interface); removing unused ports
+alone never detaches links - if GNS3 refuses, that is only logged.
 
 Both mechanisms above only ever run as part of a non-incremental `deploy`.
 For a live, one-node/one-link-at-a-time consumer of this library (like

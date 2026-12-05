@@ -2038,3 +2038,242 @@ def gns3_connection_072() -> None:
     assert len(warnings) == 1
     assert "Ethernet1" in warnings[0] and "Gi0/1" in warnings[0]
     assert conn.take_warnings() == []
+
+
+def _connection_with_cloud_and_links(cloud: dict, links: list[dict]) -> GNS3Connection:
+    existing_project = {"project_id": "p1", "name": "lab", "status": "opened"}
+    with patch.object(GNS3Connection, "delete"), patch.object(GNS3Connection, "post"):
+        return _make_incremental_connection(existing_project, [cloud], links)
+
+
+def _link_to_port(cloud: dict, port_number: int) -> dict:
+    return {
+        "link_id": f"l{port_number}",
+        "nodes": [
+            {
+                "node_id": cloud["node_id"],
+                "adapter_number": 0,
+                "port_number": port_number,
+            },
+            {"node_id": "router", "adapter_number": 0, "port_number": 0},
+        ],
+    }
+
+
+@allure.title(
+    "create_node entfernt den Port einer entfernten Schnittstelle vom Cloud-Node"
+)
+@allure.description(
+    "Live auf .204 gefunden (05.12.2026): nach remove_interface blieb der Cloud-Port stehen, und die nächste "
+    "Schnittstelle bekam dieselbe VLAN-Id: zwei Ports desselben Cloud-Nodes auf vlan5. Der inkrementelle Deploy "
+    "entfernt jetzt einen Port ohne GNS3-Link, dessen Schnittstelle nicht mehr im Graphen ist; die Nummern der "
+    "übrigen Ports bleiben, neue Ports bekommen eine neue (nicht wiederverwendete) Nummer."
+)
+@allure.tag("positiv-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def gns3_connection_073() -> None:
+    _reset_settings()
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 4), _port(1, "eth1", 5)])
+    api = _FakeGns3Api([cloud])
+    conn = _connection_with_cloud_and_links(cloud, [_link_to_port(cloud, 0)])
+    # eth1 was removed, eth2 took over its VLAN id 5
+    node = _esxi_node_with_links("PC1", ("eth0", 4), ("eth2", 5))
+
+    with (
+        patch.object(GNS3Connection, "put", side_effect=api.put),
+        patch.object(GNS3Connection, "get", side_effect=api.get),
+    ):
+        conn.create_node(node)
+
+    mapping = api.puts[0][1]["properties"]["ports_mapping"]
+    assert mapping == [_port(0, "eth0", 4), _port(2, "eth2", 5)]
+    assert [p["interface"] for p in mapping].count("vlan5") == 1
+
+
+@allure.title("create_node entfernt einen verwaisten Cloud-Port auch ohne neuen Port")
+@allure.feature("gns3_connection")
+@allure.tag("positiv-test", "gns3-connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def gns3_connection_074() -> None:
+    _reset_settings()
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 4), _port(1, "eth1", 5)])
+    api = _FakeGns3Api([cloud])
+    conn = _connection_with_cloud_and_links(cloud, [_link_to_port(cloud, 0)])
+    node = _esxi_node_with_links("PC1", ("eth0", 4))
+
+    with (
+        patch.object(GNS3Connection, "put", side_effect=api.put),
+        patch.object(GNS3Connection, "get", side_effect=api.get),
+    ):
+        result = conn.create_node(node)
+
+    assert api.puts[0][1]["properties"]["ports_mapping"] == [_port(0, "eth0", 4)]
+    assert [port["name"] for port in result["ports"]] == ["eth0"]
+
+
+@allure.title("create_node lässt einen Cloud-Port mit GNS3-Link unangetastet")
+@allure.description(
+    "Ein Port, an dem noch ein Link hängt, wird nie entfernt, auch wenn seine Schnittstelle nicht (mehr) "
+    "im Graphen steht"
+)
+@allure.tag("positiv-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def gns3_connection_075() -> None:
+    _reset_settings()
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 4), _port(1, "eth1", 5)])
+    api = _FakeGns3Api([cloud])
+    conn = _connection_with_cloud_and_links(
+        cloud, [_link_to_port(cloud, 0), _link_to_port(cloud, 1)]
+    )
+    node = _esxi_node_with_links("PC1", ("eth0", 4))
+
+    with (
+        patch.object(GNS3Connection, "put", side_effect=api.put),
+        patch.object(GNS3Connection, "get", side_effect=api.get),
+    ):
+        result = conn.create_node(node)
+
+    assert api.puts == []
+    assert result is cloud
+
+
+@allure.title("create_node lässt einem Cloud-Node nie alle Ports wegnehmen")
+@allure.feature("gns3_connection")
+@allure.tag("positiv-test", "gns3-connection")
+@allure.severity(allure.severity_level.NORMAL)
+def gns3_connection_076() -> None:
+    _reset_settings()
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 4)])
+    api = _FakeGns3Api([cloud])
+    conn = _connection_with_cloud_and_links(cloud, [])
+    node = _esxi_node_with_links("PC1")  # no interface needs a port any more
+
+    with (
+        patch.object(GNS3Connection, "put", side_effect=api.put),
+        patch.object(GNS3Connection, "get", side_effect=api.get),
+    ):
+        result = conn.create_node(node)
+
+    assert api.puts == []
+    assert result is cloud
+
+
+@allure.title("create_node: lehnt GNS3 nur das Aufräumen ab, läuft der Deploy weiter")
+@allure.description(
+    "Das Entfernen unbenutzter Ports ist Aufräumarbeit: eine Ablehnung (HTTP 409/500) wird nur gewarnt, und "
+    "dafür werden nie Links gelöst. Gehört zum Update auch ein neuer Port, bleibt die Fehlermeldung wie bisher "
+    "(bei 409 mit dem Hinweis, dass die Links gelöst waren)"
+)
+@allure.tag("negativ-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+@pytest.mark.parametrize("status", [409, 500])
+def gns3_connection_077(status: int) -> None:
+    _reset_settings()
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 4), _port(1, "eth1", 5)])
+    api = _FakeGns3Api([cloud], refuse_status=status)
+    conn = _connection_with_cloud_and_links(cloud, [_link_to_port(cloud, 0)])
+
+    with (
+        patch.object(GNS3Connection, "put", side_effect=api.put),
+        patch.object(GNS3Connection, "get", side_effect=api.get),
+        patch.object(GNS3Connection, "delete_link") as delete_link,
+    ):
+        only_cleanup = conn.create_node(_esxi_node_with_links("PC1", ("eth0", 4)))
+        assert only_cleanup is cloud  # carried on, nothing raised
+        delete_link.assert_not_called()  # housekeeping never detaches links
+        with pytest.raises(RuntimeError) as raised:
+            conn.create_node(_esxi_node_with_links("PC1", ("eth0", 4), ("eth2", 6)))
+
+    assert delete_link.call_count == (1 if status == 409 else 0)
+    assert ("even after its links were detached" in str(raised.value)) == (
+        status == 409
+    )
+
+
+class _LinkedCloudApi(_FakeGns3Api):
+    """Like GNS3 2.2.61: a port change of a Cloud node is refused (409) while a link is attached to it."""
+
+    def __init__(self, nodes: list[dict]) -> None:
+        super().__init__(nodes)
+        self.linked = True
+
+    def put(self, url: str, json: dict | None = None, **kwargs):
+        if self.linked:
+            response = requests.Response()
+            response.status_code = 409
+            self.puts.append((url, json))
+            raise requests.exceptions.HTTPError(response=response)
+        return super().put(url, json=json, **kwargs)
+
+
+@allure.title(
+    "create_node löst die Links eines verbundenen Cloud-Nodes, setzt den neuen Port und gibt die Links frei"
+)
+@allure.description(
+    "Live auf .204 gefunden (05.12.2026): ein zweiter Port (neues Interface oder zweiter Link) an einer VM, deren "
+    "Cloud-Node schon einen Link hat, scheiterte mit HTTP 409 (GNS3 2.2.61). Jetzt werden die Links dieses "
+    "Cloud-Nodes gelöst, die Ports gesetzt, und die Links stehen nicht mehr im Bestand: connect_nodes legt sie im "
+    "selben Deploy neu an."
+)
+@allure.tag("positiv-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.CRITICAL)
+def gns3_connection_078() -> None:
+    _reset_settings()
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 4)])
+    api = _LinkedCloudApi([cloud])
+    link = _link_to_port(cloud, 0)
+    unrelated = {
+        "link_id": "other",
+        "nodes": [
+            {"node_id": "a", "adapter_number": 0, "port_number": 0},
+            {"node_id": "b", "adapter_number": 0, "port_number": 0},
+        ],
+    }
+    conn = _connection_with_cloud_and_links(cloud, [link, unrelated])
+    node = _esxi_node_with_links("PC1", ("eth0", 4), ("eth1", 5))
+
+    def delete_link(ip, port, project_id, link_id):
+        assert (ip, port, project_id, link_id) == ("10.20.20.231", 80, "p1", "l0")
+        api.linked = False
+
+    with (
+        patch.object(GNS3Connection, "put", side_effect=api.put),
+        patch.object(GNS3Connection, "get", side_effect=api.get),
+        patch.object(GNS3Connection, "delete_link", side_effect=delete_link) as deleted,
+    ):
+        result = conn.create_node(node)
+
+    deleted.assert_called_once()
+    assert len(api.puts) == 2  # refused, then accepted after the detach
+    assert [p["name"] for p in result["ports"]] == ["eth0", "eth1"]
+    # the detached link is "missing" again for connect_nodes, the unrelated one is untouched
+    assert conn._existing_links == [unrelated]
+    assert not conn._link_exists(cloud["node_id"], "router")
+
+
+@allure.title("create_node löst bei 409 keine Links, wenn der Cloud-Node keine hat")
+@allure.description(
+    "Ein 409 aus einem anderen Grund bleibt ein Fehler mit der bisherigen Meldung"
+)
+@allure.tag("negativ-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def gns3_connection_079() -> None:
+    _reset_settings()
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 4)])
+    api = _FakeGns3Api([cloud], refuse_status=409)
+    conn = _connection_with_cloud_and_links(cloud, [])
+
+    with (
+        patch.object(GNS3Connection, "put", side_effect=api.put),
+        patch.object(GNS3Connection, "get", side_effect=api.get),
+        patch.object(GNS3Connection, "delete_link") as deleted,
+        pytest.raises(RuntimeError, match="Detach its existing links"),
+    ):
+        conn.create_node(_esxi_node_with_links("PC1", ("eth0", 4), ("eth1", 5)))
+
+    deleted.assert_not_called()

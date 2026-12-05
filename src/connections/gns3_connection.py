@@ -704,7 +704,13 @@ class GNS3Connection(APIHandler):
         would use the wrong port (a Cloud with one port) or fail (two or more).
         Existing ports keep their number, name and link, a port is only appended for each interface that has
         none (matched by name, case-insensitive), and an existing port whose Linux interface (``vlan<id>``)
-        differs from the interface's current VLAN gets the new interface. Nothing is ever removed. The change is
+        differs from the interface's current VLAN gets the new interface. A port whose interface has left the
+        graph (``remove_interface``, ``remove_link``) and that has no GNS3 link is removed: left in place it
+        pointed at a VLAN subinterface that no longer exists, and when a later interface took over that VLAN id
+        two ports of the Cloud node named the same host interface (found live on .204, 2026-12-05). A port with a
+        link is never touched, and a Cloud node is never left without ports. GNS3 2.2.61 refuses port changes while
+        a Cloud has links: for a NEW port the Cloud's links are then deleted, the ports set, and the links are created
+        again by the same deploy (they are gone for a moment); removing unused ports alone never does that. The change is
         one GNS3 node update (``PUT /v2/projects/<id>/nodes/<node_id>`` with the whole ``ports_mapping``); GNS3
         then regenerates the node's ``ports``. Nothing is sent if the ports are already right.
         :param node: the ESXi node the Cloud node represents
@@ -714,14 +720,27 @@ class GNS3Connection(APIHandler):
             before ports can change) or the new ports do not show up afterwards.
         """
         wanted = self._create_ports_mapping(node)
-        current = [
+        current_all = [
             dict(port)
             for port in (existing.get("properties") or {}).get("ports_mapping") or []
         ]
-        by_name = {str(port.get("name", "")).lower(): port for port in current}
+        # numbers of removed ports are not handed out again: a port number stays what it was in GNS3's eyes
         next_number = (
-            max((int(port["port_number"]) for port in current), default=-1) + 1
+            max((int(port["port_number"]) for port in current_all), default=-1) + 1
         )
+        wanted_names = {want["name"].lower() for want in wanted}
+        linked = self._linked_cloud_ports(existing)
+        stale = [
+            port
+            for port in current_all
+            if str(port.get("name", "")).lower() not in wanted_names
+            and int(port["port_number"]) not in linked
+        ]
+        if not wanted and len(stale) == len(current_all):
+            stale = []  # nothing would be left: keep the unused ports rather than a Cloud node without any
+        current = [port for port in current_all if port not in stale]
+        by_name = {str(port.get("name", "")).lower(): port for port in current}
+        removed = [str(port["name"]) for port in stale]
         added: list[str] = []
         retargeted: list[str] = []
         for want in wanted:
@@ -735,12 +754,13 @@ class GNS3Connection(APIHandler):
             elif port.get("interface") != want["interface"]:
                 port["interface"] = want["interface"]
                 retargeted.append(want["name"])
-        if not added and not retargeted:
+        if not added and not retargeted and not removed:
             return existing
 
         changes = ", ".join(
             [f"adds port {name}" for name in added]
             + [f"re-binds port {name}" for name in retargeted]
+            + [f"removes unused port {name}" for name in removed]
         )
         if Settings.IS_DRY_RUN:
             Verbosity.volumatic_print(
@@ -755,19 +775,51 @@ class GNS3Connection(APIHandler):
             f"{self.url}/v2/projects/{self.project['project_id']}"
             f"/nodes/{existing['node_id']}"
         )
+
+        def put_ports() -> dict[str, Any]:
+            result = self.put(node_url, json={"properties": {"ports_mapping": current}})
+            if not self._ports_present(result, added):
+                result = self.get(node_url)
+            return result
+
+        detached = False
         try:
-            updated = self.put(
-                node_url, json={"properties": {"ports_mapping": current}}
-            )
-            if not self._ports_present(updated, added):
-                updated = self.get(node_url)
+            try:
+                updated = put_ports()
+            except requests.exceptions.HTTPError as refused:
+                # GNS3 2.2.61 refuses port changes while a Cloud has links (also a stopped one). A new port (a new
+                # interface or link of a VM that already has a link) is worth detaching the links for: this deploy
+                # creates them again in its link phase, they are only gone for a moment. Housekeeping alone (unused
+                # ports) is not.
+                attached = self._links_of_cloud(existing)
+                if (
+                    getattr(refused.response, "status_code", None) != 409
+                    or (removed and not added and not retargeted)
+                    or not attached
+                ):
+                    raise
+                self._detach_cloud_links(node, attached)
+                detached = True
+                updated = put_ports()
         except requests.exceptions.HTTPError as exc:
             status = getattr(exc.response, "status_code", None)
+            if removed and not added and not retargeted:
+                # only housekeeping (unused ports): the deploy itself does not depend on it, so it carries on
+                logger.warning(
+                    f"GNS3 refused to remove the unused ports {removed} of the Cloud node '{node.name}' "
+                    f"(HTTP {status}); they stay until the node's links are detached or a full deploy rebuilds it."
+                )
+                return existing
             if status == 409:
                 raise RuntimeError(
-                    f"GNS3 refused to update the ports of the Cloud node '{node.name}' ({changes}; HTTP 409). "
-                    "Detach its existing links before changing its ports, or use a full deploy "
-                    "to rebuild the Cloud node and its links."
+                    f"GNS3 refused to update the ports of the Cloud node '{node.name}' ({changes}; HTTP 409)"
+                    + (
+                        " even after its links were detached - they are created again by the next deploy "
+                        "(run it again, or do a full deploy to rebuild the Cloud node and its links)."
+                        if detached
+                        else ". Detach its existing links before changing its ports, or use a full deploy "
+                        "to rebuild the Cloud node and its links."
+                    )
                 ) from exc
             raise RuntimeError(
                 f"GNS3 refused to update the ports of the Cloud node '{node.name}' ({changes}; HTTP {status}). "
@@ -781,6 +833,49 @@ class GNS3Connection(APIHandler):
             )
         self._existing_nodes_by_name[node.name] = updated
         return updated
+
+    def _links_of_cloud(self, existing: dict[str, Any]) -> list[dict[str, Any]]:
+        """The GNS3 links (as of the connection's snapshot) that end at this Cloud node."""
+        return [
+            link
+            for link in self._existing_links
+            if any(
+                endpoint.get("node_id") == existing.get("node_id")
+                for endpoint in link.get("nodes", [])
+            )
+        ]
+
+    def _detach_cloud_links(
+        self, node: GenericNode, links: list[dict[str, Any]]
+    ) -> None:
+        """
+        Deletes these links so GNS3 accepts a port change of the Cloud node, and forgets them in the snapshot of existing
+        links: connect_nodes then sees them as missing and creates them again in the same deploy.
+        :raises RuntimeError: Is thrown when a link cannot be deleted.
+        """
+        Verbosity.volumatic_print(
+            Verbosity.NORMAL,
+            f"Detaches {len(links)} link(s) of Cloud node {node.name} to change its ports (this deploy creates them again)",
+        )
+        for link in links:
+            GNS3Connection.delete_link(
+                self.ip, self.port, self.project["project_id"], link["link_id"]
+            )
+            self._existing_links = [
+                other
+                for other in self._existing_links
+                if other.get("link_id") != link["link_id"]
+            ]
+
+    def _linked_cloud_ports(self, existing: dict[str, Any]) -> set[int]:
+        """The port numbers of this Cloud node that a GNS3 link (as of the connection's snapshot) is attached to."""
+        return {
+            int(endpoint["port_number"])
+            for link in self._existing_links
+            for endpoint in link.get("nodes", [])
+            if endpoint.get("node_id") == existing.get("node_id")
+            and endpoint.get("port_number") is not None
+        }
 
     @staticmethod
     def _ports_present(node_info: dict[str, Any] | None, names: list[str]) -> bool:

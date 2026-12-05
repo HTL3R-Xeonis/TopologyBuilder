@@ -322,8 +322,8 @@ class TopologyBackend:
         (the GNS3 VM's VLAN subinterface of that port group goes away, see add_node's docstring for that caveat), then the
         VM's network adapter is hot-removed (the VM keeps running) and the now unused port group ``<node>_<interface>`` is
         deleted (VMOrchestrator.remove_esxi_interface), and only then the interface leaves ``extra_interfaces`` of the
-        topology YAML, so a failure leaves the file unchanged and the call can simply be repeated. The Cloud node of the
-        VM in GNS3 keeps its (now unused) port, as it does after remove_link.
+        topology YAML, so a failure leaves the file unchanged and the call can simply be repeated. The unused port of the
+        VM's Cloud node in GNS3 goes with the incremental deploy (VMOrchestrator/GNS3Connection._sync_cloud_ports).
         :param topology_file: path to the topology YAML file
         :param node: name of the ESXi VM
         :param interface: name of the interface to remove
@@ -603,6 +603,30 @@ class TopologyBackend:
         self._refresh_persistent_vlan_config(topology_file)
 
     @staticmethod
+    def _port_name_matches(node: dict, port_name: str, interface: str) -> bool:
+        """
+        Whether GNS3's port ``port_name`` of ``node`` is the port the topology calls ``interface`` - the same rules
+        GNS3Connection._get_adapter uses when it creates the link: the same name ignoring case (``Gi1/0`` for ``gi1/0``),
+        else the only port of the node (a VPCS ``Ethernet0`` for ``gi0/0``), else the one port with the same trailing
+        number. Before 2026-12-05 only an exactly equal name counted, so a link whose names differ only like that was
+        never found and stayed in GNS3 while its edge left the topology file.
+        """
+        if port_name.lower() == interface.lower():
+            return True
+        ports = node.get("ports") or []
+        if len(ports) == 1:
+            return True
+        number = GNS3Connection._trailing_number(interface)
+        if number is None:
+            return False
+        same_number = [
+            port
+            for port in ports
+            if GNS3Connection._trailing_number(str(port.get("name", ""))) == number
+        ]
+        return len(same_number) == 1 and same_number[0].get("name") == port_name
+
+    @staticmethod
     def _pick_live_link(
         candidates: list[dict],
         node1: dict,
@@ -635,7 +659,9 @@ class TopologyBackend:
             for endpoint in link["nodes"]:
                 if endpoint["node_id"] == node["node_id"]:
                     name = port_name(node, endpoint)
-                    return name is None or name == interface
+                    return name is None or TopologyBackend._port_name_matches(
+                        node, name, interface
+                    )
             return False
 
         if len(candidates) == 1:
