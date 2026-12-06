@@ -867,6 +867,72 @@ class GNS3Connection(APIHandler):
                 if other.get("link_id") != link["link_id"]
             ]
 
+    @classmethod
+    def cloud_port_problems(
+        cls,
+        node: GenericNode,
+        cloud: dict[str, Any],
+        links: list[dict[str, Any]],
+    ) -> tuple[list[str], list[str]]:
+        """
+        Compares the ports of an ESXi VM's GNS3 Cloud node with what the topology needs (one port per interface that
+        is not on a direct ESXi-ESXi link, named like the interface, pointing at the interface's VLAN subinterface).
+        Read only; the repair is the next deploy / port change (``_sync_cloud_ports``).
+        :param node: the ESXi node the Cloud node represents
+        :param cloud: the Cloud node as GNS3 returned it
+        :param links: all GNS3 links of the project
+        :return: (problems, notes). A problem is a port the topology needs but the Cloud lacks, a port that points at
+            another interface than the topology's VLAN, two ports naming the same host interface, or a port of an
+            interface that is gone but still carries a GNS3 link. A note is an unused port without a link: harmless,
+            it stays until the next port change.
+        """
+        wanted = {
+            want["name"].lower(): want for want in cls._create_ports_mapping(node)
+        }
+        ports = [
+            port for port in (cloud.get("properties") or {}).get("ports_mapping") or []
+        ]
+        linked = {
+            int(endpoint["port_number"])
+            for link in links
+            for endpoint in link.get("nodes", [])
+            if endpoint.get("node_id") == cloud.get("node_id")
+            and endpoint.get("port_number") is not None
+        }
+        problems: list[str] = []
+        notes: list[str] = []
+        by_name = {str(port.get("name", "")).lower(): port for port in ports}
+        for name, want in wanted.items():
+            port = by_name.get(name)
+            if port is None:
+                problems.append(
+                    f"no port for interface '{want['name']}' (a link to it has nowhere to attach)"
+                )
+            elif port.get("interface") != want["interface"]:
+                problems.append(
+                    f"port '{port.get('name')}' points at '{port.get('interface')}', the topology needs '{want['interface']}'"
+                )
+        host_interfaces: dict[str, str] = {}
+        for port in ports:
+            host = str(port.get("interface", ""))
+            if host in host_interfaces:
+                problems.append(
+                    f"ports '{host_interfaces[host]}' and '{port.get('name')}' both use '{host}'"
+                )
+            host_interfaces[host] = str(port.get("name", ""))
+        for port in ports:
+            if str(port.get("name", "")).lower() in wanted:
+                continue
+            if int(port.get("port_number", -1)) in linked:
+                problems.append(
+                    f"port '{port.get('name')}' has a GNS3 link but the topology has no such interface"
+                )
+            else:
+                notes.append(
+                    f"unused port '{port.get('name')}' (stays until the next port change)"
+                )
+        return problems, notes
+
     def _linked_cloud_ports(self, existing: dict[str, Any]) -> set[int]:
         """The port numbers of this Cloud node that a GNS3 link (as of the connection's snapshot) is attached to."""
         return {

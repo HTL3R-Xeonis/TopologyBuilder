@@ -701,6 +701,51 @@ class VMOrchestrator:
             )
         ]
 
+    @staticmethod
+    def _verify_cloud_ports(
+        graph: Graph,
+        gns3_nodes_by_name: dict[str, dict],
+        gns3_links: list[dict],
+    ) -> list[tuple[bool, str]]:
+        """
+        One result per ESXi VM that has a GNS3 Cloud node: do its ports match the topology (see
+        ``GNS3Connection.cloud_port_problems``)? A Cloud node that is missing is reported by the link checks.
+        """
+        results: list[tuple[bool, str]] = []
+        for name, node in graph.nodes.items():
+            cloud = gns3_nodes_by_name.get(name)
+            if node.env != Environment.ON_ESXI or cloud is None:
+                continue
+            if cloud.get("node_type") != "cloud":
+                continue
+            try:
+                problems, notes = GNS3Connection.cloud_port_problems(
+                    node, cloud, gns3_links
+                )
+            except Exception as exc:  # noqa: BLE001 - best effort or a check: the failure becomes a result, never a crash
+                results.append(
+                    (
+                        False,
+                        f"GNS3 Cloud node '{name}': ports could not be checked ({exc})",
+                    )
+                )
+                continue
+            if problems:
+                results.append(
+                    (
+                        False,
+                        f"GNS3 Cloud node '{name}': ports differ from the topology - "
+                        + "; ".join(problems)
+                        + " (the next deploy or interface change adjusts them)",
+                    )
+                )
+            else:
+                extra = f" ({'; '.join(notes)})" if notes else ""
+                results.append(
+                    (True, f"GNS3 Cloud node '{name}': ports match the topology{extra}")
+                )
+        return results
+
     def verify_graph(self, graph: Graph, project_name: str) -> list[tuple[bool, str]]:
         """
         Runs a structural health check against real infrastructure. This is
@@ -818,6 +863,8 @@ class VMOrchestrator:
                         results.append(
                             (True, f"ESXi VM '{name}': powered on, IP {ip_address}")
                         )
+
+        results.extend(self._verify_cloud_ports(graph, gns3_nodes_by_name, gns3_links))
 
         seen_edges = set()
         for node in graph.nodes.values():

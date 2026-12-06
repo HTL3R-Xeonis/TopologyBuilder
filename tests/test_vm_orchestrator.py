@@ -2528,3 +2528,92 @@ def vm_orchestrator_072() -> None:
     esxi_connection.delete_port_group.reset_mock()
     esxi_connection.find_unused_port_groups.side_effect = RuntimeError("no host")
     orchestrator.remove_esxi_node_port_groups(graph, "VM1", ["VM0_eth0"])  # only logged
+
+
+def _esxi_graph_node(name: str, *interfaces: tuple[str, int]):
+    router = MagicMock()
+    router.env = "gns3"
+    node = GenericNode("Ubuntu-Server", "VM", name)
+    for if_name, vlan_id in interfaces:
+        interface = node.add_interface(if_name)
+        interface.vlan = VirtualLan(name, if_name)
+        interface.vlan.id = vlan_id
+        interface.connect_to(router, MagicMock())
+    return node
+
+
+def _cloud(name: str, *ports: tuple[str, int]) -> dict:
+    return {
+        "node_id": f"id-{name}",
+        "name": name,
+        "node_type": "cloud",
+        "properties": {
+            "ports_mapping": [
+                {
+                    "interface": f"vlan{vlan}",
+                    "name": n,
+                    "port_number": i,
+                    "type": "ethernet",
+                }
+                for i, (n, vlan) in enumerate(ports)
+            ]
+        },
+    }
+
+
+@allure.title(
+    "_verify_cloud_ports meldet passende und abweichende Cloud-Ports je ESXi-VM"
+)
+@allure.description(
+    "Gesundheitsprüfung der Cloud-Ports: eine Zeile je ESXi-VM mit Cloud-Node; passende Ports sind grün, ein fehlender Port rot mit Hinweis auf die Reparatur; Knoten ohne Cloud-Node oder von anderem Typ werden übersprungen"
+)
+@allure.tag("positiv-test", "negativ-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.NORMAL)
+def vm_orchestrator_073() -> None:
+    good = _esxi_graph_node("PC1", ("eth0", 2))
+    bad = _esxi_graph_node("PC2", ("eth0", 3), ("eth1", 4))
+    other = _esxi_graph_node("PC3", ("eth0", 6))
+    graph = MagicMock()
+    graph.nodes = {"PC1": good, "PC2": bad, "PC3": other, "PC4": MagicMock(env="gns3")}
+    nodes = {
+        "PC1": _cloud("PC1", ("eth0", 2)),
+        "PC2": _cloud("PC2", ("eth0", 3)),
+        "PC3": {"node_id": "id-PC3", "name": "PC3", "node_type": "vpcs"},
+    }
+
+    results = VMOrchestrator._verify_cloud_ports(graph, nodes, [])
+
+    assert len(results) == 2
+    assert results[0] == (True, "GNS3 Cloud node 'PC1': ports match the topology")
+    ok, text = results[1]
+    assert not ok
+    assert (
+        "'PC2'" in text
+        and "no port for interface 'eth1'" in text
+        and "next deploy" in text
+    )
+
+
+@allure.title(
+    "_verify_cloud_ports meldet unbrauchbare Interfaces als Ergebnis statt abzustürzen"
+)
+@allure.description(
+    "Fehlt einem Interface das VLAN, ist die Port-Liste nicht berechenbar; das ist eine fehlgeschlagene Zeile, kein Abbruch der ganzen Prüfung"
+)
+@allure.tag("negativ-test", "vm-orchestrator")
+@allure.feature("vm_orchestrator")
+@allure.severity(allure.severity_level.NORMAL)
+def vm_orchestrator_074() -> None:
+    broken = _esxi_graph_node("PC1", ("eth0", 2))
+    broken.interfaces["eth0"].vlan = None
+    graph = MagicMock()
+    graph.nodes = {"PC1": broken}
+
+    results = VMOrchestrator._verify_cloud_ports(
+        graph, {"PC1": _cloud("PC1", ("eth0", 2))}, []
+    )
+
+    assert len(results) == 1
+    ok, text = results[0]
+    assert not ok and "could not be checked" in text

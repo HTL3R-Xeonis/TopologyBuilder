@@ -2277,3 +2277,96 @@ def gns3_connection_079() -> None:
         conn.create_node(_esxi_node_with_links("PC1", ("eth0", 4), ("eth1", 5)))
 
     deleted.assert_not_called()
+
+
+def _link_to_port(cloud: dict, port_number: int) -> dict:
+    return {
+        "link_id": f"l{port_number}",
+        "nodes": [
+            {
+                "node_id": cloud["node_id"],
+                "adapter_number": 0,
+                "port_number": port_number,
+            },
+            {"node_id": "id-router", "adapter_number": 0, "port_number": 0},
+        ],
+    }
+
+
+@allure.title("cloud_port_problems: Ports passen zur Topologie, keine Befunde")
+@allure.description(
+    "Gesundheitsprüfung: Ein Cloud-Node mit genau den Ports, die die Topologie braucht (Name und VLAN-Subinterface), meldet weder Probleme noch Hinweise"
+)
+@allure.tag("positiv-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def gns3_connection_080() -> None:
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 2), _port(1, "eth1", 5)])
+    node = _esxi_node_with_links("PC1", ("eth0", 2), ("eth1", 5))
+
+    assert GNS3Connection.cloud_port_problems(node, cloud, []) == ([], [])
+
+
+@allure.title(
+    "cloud_port_problems: fehlender Port und falsches Interface sind Probleme"
+)
+@allure.description(
+    "Der Cloud-Node kennt eth1 nicht (ein Link dorthin hätte keinen Anschluss), und eth0 zeigt auf das VLAN 9 statt 2"
+)
+@allure.tag("negativ-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def gns3_connection_081() -> None:
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 9)])
+    node = _esxi_node_with_links("PC1", ("eth0", 2), ("eth1", 5))
+
+    problems, notes = GNS3Connection.cloud_port_problems(node, cloud, [])
+
+    assert notes == []
+    assert len(problems) == 2
+    assert any("points at 'vlan9'" in p and "'vlan2'" in p for p in problems)
+    assert any("no port for interface 'eth1'" in p for p in problems)
+
+
+@allure.title(
+    "cloud_port_problems: zwei Ports mit demselben Host-Interface sind ein Problem"
+)
+@allure.description(
+    "Der Fehler vom 05.12.2026 auf .204: nach einem entfernten Interface übernahm ein neues dessen VLAN-ID, zwei Ports nannten dasselbe vlan-Interface"
+)
+@allure.tag("negativ-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def gns3_connection_082() -> None:
+    cloud = _cloud_node(
+        "PC1", [_port(0, "eth0", 2), _port(1, "eth1", 5), _port(2, "eth2", 5)]
+    )
+    node = _esxi_node_with_links("PC1", ("eth0", 2), ("eth1", 5))
+
+    problems, _ = GNS3Connection.cloud_port_problems(node, cloud, [])
+
+    assert any("both use 'vlan5'" in p for p in problems)
+
+
+@allure.title(
+    "cloud_port_problems: ungenutzter Port ist ein Hinweis, Port mit Link ist ein Problem"
+)
+@allure.description(
+    "Ein Port ohne Interface in der Topologie und ohne Link bleibt bis zur nächsten Port-Änderung (bekanntes, harmloses Verhalten, nur Hinweis); trägt er noch einen GNS3-Link, ist es ein Problem"
+)
+@allure.tag("positiv-test", "gns3-connection")
+@allure.feature("gns3_connection")
+@allure.severity(allure.severity_level.NORMAL)
+def gns3_connection_083() -> None:
+    cloud = _cloud_node("PC1", [_port(0, "eth0", 2), _port(1, "eth1", 5)])
+    node = _esxi_node_with_links("PC1", ("eth0", 2))
+
+    problems, notes = GNS3Connection.cloud_port_problems(node, cloud, [])
+    assert problems == []
+    assert len(notes) == 1 and "eth1" in notes[0]
+
+    problems, notes = GNS3Connection.cloud_port_problems(
+        node, cloud, [_link_to_port(cloud, 1)]
+    )
+    assert notes == []
+    assert len(problems) == 1 and "'eth1' has a GNS3 link" in problems[0]
