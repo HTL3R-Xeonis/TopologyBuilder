@@ -127,6 +127,13 @@ anything this tool didn't create:
 Both cleanup steps (and the vSwitch reset itself) are skipped entirely in
 `--incremental` mode, which never removes anything.
 
+Port groups are not left behind by a live delete either: `TopologyBackend.remove_node` deletes the port groups of
+the removed ESXi VM, including the one the last removed end of a direct link sat on (read from the VM's adapters
+before the VM is deleted), as long as nothing else uses them. `delete_orphans` deletes the port groups a deleted
+orphan VM leaves unused (only those that were in use before, never an unrelated unused group). Port groups on the tool's vSwitch that no adapter uses and that the topology does not describe
+(leftovers of earlier deletes or of a deployment torn down by hand) are found as orphans of the type
+`esxi_port_group`.
+
 An incremental deploy keeps the VLAN id of every link that already exists:
 the ids are numbered by position in the topology file, so a link added in
 the middle would otherwise shift the ids of all later ones, while their port
@@ -168,11 +175,12 @@ succeeded, so a failure leaves the file describing what is really there:
 | Method | Purpose |
 |---|---|
 | `deploy_topology(file, yaml_text)` | Validate, then deploy a whole topology (incremental per `Settings.INCREMENTAL_DEPLOY`) |
-| `add_node` / `remove_node` | Deploy / delete one node live and update the file |
-| `add_link` / `remove_link(file, node1, node2, if1=None, if2=None)` | Connect / disconnect two nodes live and update the file. Two nodes can be linked more than once over different interfaces (`Graph.edges`, `Interface.peer`): `if1`/`if2` pick the link to remove, without them every edge between the two leaves the file and the first live link goes |
+| `add_node` / `remove_node` | Deploy / delete one node live and update the file. `remove_node` also deletes the removed ESXi VM's port groups and afterwards rewrites the GNS3 VM's boot-time VLAN service |
+| `add_interface(file, node, interface)` / `remove_interface(file, node, interface)` | Give an ESXi VM a network interface without a link / remove one again, while the VM keeps running (a vmxnet3 adapter is hot-added / hot-removed, on its own isolated port group `<node>_<interface>`; the VM's Cloud node on GNS3 gets / loses a port for it). Such interfaces are stored under `extra_interfaces` in the topology file (see below), written only after the deploy succeeded. A link to the interface can be added later with `add_link`. `add_interface` refuses an invalid or already used name and more than 10 adapters per VM; `remove_interface` refuses an interface an edge still uses (remove the link first) and the last interface of a VM |
+| `add_link` / `remove_link(file, node1, node2, if1=None, if2=None)` | Connect / disconnect two nodes live and update the file. Two nodes can be linked more than once over different interfaces (`Graph.edges`, `Interface.peer`): `if1`/`if2` pick the link to remove (the live link is also found when GNS3's port name is written differently: same name ignoring case, the node's only port, or the one port with the same trailing number), without them every edge between the two leaves the file and the first live link goes; the GNS3 VM's boot-time VLAN service is rewritten afterwards |
 | `verify(file, fix=False, fix_vlan_subinterfaces=False)` | The `verify` checks; with `fix=True` first the low-risk repairs. Returns `(repairs, [(passed, description)])`; includes the GNS3 VM VLAN subinterface check and the boot-time VLAN service check (`fix=True` writes that service). Re-creating missing subinterfaces is NOT part of `fix`, only `fix_vlan_subinterfaces=True` does it (see the warning below) |
 | `repair_vlan_subinterfaces(file)` | Only the subinterface repair (re-create missing ones, restart the ESXi VMs' Cloud nodes); returns what was done, empty if nothing was missing |
-| `find_orphans(file)` / `delete_orphans(file, orphans)` | Live resources no node in the file describes (and their permanent deletion) |
+| `find_orphans(file)` / `delete_orphans(file, orphans)` | Live resources no node in the file describes (and their permanent deletion). Each entry has the type `gns3_node`, `esxi_vm` or `esxi_port_group`; after a delete the GNS3 VM's boot-time VLAN service is rewritten for the topology |
 
 ## GNS3 VM Deploy (used by Igdrasyl, not the CLI)
 
@@ -225,6 +233,20 @@ edges:
   - [ISP1-BB1, gi0/0, ISP1-BB2, gi0/0]
 ```
 
+Optionally, a third top-level key `extra_interfaces` gives ESXi VMs interfaces that no edge uses (each becomes a
+vmxnet3 adapter on its own port group, without a link; this is what `add_interface` writes):
+
+```yaml
+extra_interfaces:
+  <node name>:
+    - <interface name>
+```
+
+Only ESXi-hosted nodes may appear there; a name must be a printable string without leading/trailing whitespace, at
+most 32 characters, unique per node and not used by an edge of that node (also not through the same port group name,
+`gi0/1` and `gi0-1` collide); edges and extra interfaces of one VM together may not exceed 10 adapters. Other
+top-level keys (for example `positions`, which Igdrasyl stores) are kept unchanged when the file is saved.
+
 An edge between two GNS3-hosted nodes becomes a direct GNS3 link. An edge
 touching an ESXi-hosted node gets bridged through a GNS3 Cloud node bound to
 a VLAN subinterface on the GNS3 VM. An edge between two ESXi-hosted nodes
@@ -256,7 +278,10 @@ of that name is destroyed if it did not exist before, and the datastore folder
 is deleted if it did not exist before and no registered VM lives in it. A
 failing cleanup step only logs a warning with the manual hint and never
 replaces the original error. The error text of a failed pull task includes the
-whole ESXi fault (type, message, HTTP status code, nested causes). Open: once,
+whole ESXi fault (type, message, HTTP status code, nested causes). A pull is given up when the host reports no
+progress for `Settings.API.OVA_DEPLOY_STALL_SECONDS` (600 s), so a big OVA on a slow disk that keeps progressing is
+not cut off by a fixed time; `OVA_DEPLOY_TIMEOUT_SECONDS` (4 hours) stays as an upper bound whatever the progress.
+Both are `Settings.API` attributes, not keys of `settings.yml`. Open: once,
 right after an aborted import, the next import of the same name failed with an
 HTTP 403 reported by the pull task that a retry did not repeat; the cause is
 not known.
@@ -277,7 +302,7 @@ whichever is available in your environment.
 | `topologybuilder generate-deploy "<prompt>" --address ... --esxi_username ... [--output PATH] [same deploy options as above]` | Generates a topology from a prompt exactly like `generate` (including its retry/validation behaviour), then immediately deploys it exactly like `deploy` - only if a valid topology was generated. |
 | `topologybuilder destroy --address ... --esxi_username ...` | Tear down a previously deployed topology: deletes its ESXi-hosted VMs/port groups and its GNS3 project entirely (not just its nodes). |
 | `topologybuilder verify --address ... --esxi_username ... [--fix]` | Structural health check against a deployed topology (GNS3 nodes started, ESXi VMs powered on, trunk NIC wiring, trunk port group security policy - promiscuous mode, MAC address changes and forged transmits must be accepted -, port groups present, the "GNS3 Cloud node ports" check (one line per ESXi VM with a Cloud node: it has a port for every interface that needs one, each port points at the interface's VLAN subinterface, no two ports share a host interface, no port of a removed interface still carries a link; an unused port without a link is only noted, read only, the next deploy or interface change adjusts the ports), and the "GNS3 VM VLAN subinterfaces" check: the `ip link` VLAN subinterfaces on the GNS3 VM vanish when that VM reboots, which silently cuts every link between a GNS3 node and an ESXi VM. Every `deploy` (and every node or link added or removed through the backend, and every `delete_orphans`) therefore also writes a managed boot-time service on the GNS3 VM (`/usr/local/sbin/topologybuilder-vlan-subinterfaces.sh` plus a systemd oneshot unit ordered before `gns3.service`), generated from the deployed topology and fully rewritten on each deploy, so it always matches the current VLANs and stale ones disappear; the "boot-time VLAN service" check compares it with the topology, and `--fix` (re)writes it, touching no running link; its SSH login uses `Settings.GNS3.USERNAME` / `GNS3_PASSWORD`). Not a ping test - this project never assigns IP addresses to nodes, so there's no address to ping; an ESXi VM's IP (if VMware Tools reports one) is shown for information only and never fails the check, since topology VLANs have no DHCP server. `--fix` applies a curated, low-risk set of automatic repairs first (power on a stopped ESXi VM, start a stopped GNS3 node, create a missing port group, re-tag a port group whose VLAN id differs from the topology's (`verify` reports such a port group, and two port groups sharing one id), set a deviating trunk port group's security policy to Accept) and re-checks afterward - never redeploys a genuinely missing VM/node, use `deploy --incremental` for that. **`--fix-vlan-subinterfaces`** additionally re-creates the missing VLAN subinterfaces on the GNS3 VM and restarts the Cloud nodes of the ESXi VMs so they bind to them again - **warning: on the project's lab this step twice took the ESXi host's network (and the GNS3 VM) down within seconds, the cause is not understood yet; only run it with someone ready to restart the blade**. |
-| `topologybuilder orphans --address ... --esxi_username ... [--fix]` | Lists live GNS3 nodes and ESXi VMs that don't correspond to any node in the topology file - typically left behind when a live node/link delete (as used by Igdrasyl) partially fails, e.g. the GNS3 side deletes but the following ESXi VM delete times out, or vice versa, before the topology file itself is updated. `--fix` permanently deletes everything found instead of only listing it. Exits non-zero if any orphans remain, so it's safe to run unattended as a periodic health check. |
+| `topologybuilder orphans --address ... --esxi_username ... [--fix]` | Lists live GNS3 nodes, tool-created ESXi VMs and unused ESXi port groups (type `esxi_port_group`: no adapter on them, not part of the topology) that don't correspond to anything in the topology file - typically left behind when a live node/link delete (as used by Igdrasyl) partially fails, e.g. the GNS3 side deletes but the following ESXi VM delete times out, or vice versa, before the topology file itself is updated. `--fix` permanently deletes everything found instead of only listing it. Exits non-zero if any orphans remain, so it's safe to run unattended as a periodic health check. |
 | `topologybuilder doctor --address ... --esxi_username ...` | Read-only preflight check against real infrastructure: vSwitch/trunk port group existence (or whether a deploy would auto-create them), which datastore would be used, GNS3 VM reachability, and Template-API reachability. Never mutates anything. No topology file needed. |
 | `topologybuilder status --address ... --esxi_username ...` | Check connectivity to the ESXi host and GNS3 VM, and list GNS3 projects with each one's node/started counts. No topology file needed. |
 | `topologybuilder templates` | List available ESXi and GNS3 template names - valid values for a node's `image` field. |
@@ -309,6 +334,8 @@ topologybuilder --topology ./topology_example.yaml deploy \
 ```bash
 LITERAL_API_VALUES=true pytest tests
 ```
+
+Last measured run (v1.1.0, 2026-12-06): 561 passed.
 
 `LITERAL_API_VALUES=true` makes template-lookup calls return the hardcoded
 literal set (see `src/settings/settings.py`) instead of hitting the real
